@@ -94,27 +94,31 @@ class McpServerTest(unittest.TestCase):
                 #include "esp_err.h"
                 using nvs_handle_t = unsigned;
                 constexpr int NVS_READONLY = 0, NVS_READWRITE = 1;
-                inline std::string saved_tavily_key;
+                inline std::string saved_tavily_key, saved_firecrawl_key;
+                inline std::string& SavedKey(std::string_view key) {
+                    if (key.size() > 15) std::abort();  // NVS_KEY_NAME_MAX_SIZE - 1
+                    if (key == "tavily_api_key") return saved_tavily_key;
+                    if (key == "firecrawl_key") return saved_firecrawl_key;
+                    std::abort();
+                }
                 inline int nvs_open(const char*, int, nvs_handle_t* nvs) {
                     *nvs = 1;
                     return ESP_OK;
                 }
                 inline int nvs_get_str(nvs_handle_t, const char* key, char* buffer, size_t* size) {
-                    if (std::string_view(key) != "tavily_api_key" || saved_tavily_key.empty() ||
-                        saved_tavily_key.size() >= *size) return 1;
-                    std::memcpy(buffer, saved_tavily_key.c_str(), saved_tavily_key.size() + 1);
-                    *size = saved_tavily_key.size() + 1;
+                    const auto& saved = SavedKey(key);
+                    if (saved.empty() || saved.size() >= *size) return 1;
+                    std::memcpy(buffer, saved.c_str(), saved.size() + 1);
+                    *size = saved.size() + 1;
                     return ESP_OK;
                 }
                 inline void nvs_close(nvs_handle_t) {}
                 inline int nvs_set_str(nvs_handle_t, const char* key, const char* value) {
-                    if (std::string_view(key) != "tavily_api_key") std::abort();
-                    saved_tavily_key = value;
+                    SavedKey(key) = value;
                     return ESP_OK;
                 }
                 inline int nvs_erase_key(nvs_handle_t, const char* key) {
-                    if (std::string_view(key) != "tavily_api_key") std::abort();
-                    saved_tavily_key.clear();
+                    SavedKey(key).clear();
                     return ESP_OK;
                 }
                 inline int nvs_commit(nvs_handle_t) { return ESP_OK; }
@@ -147,24 +151,35 @@ class McpServerTest(unittest.TestCase):
                     }
                     void SetContent(std::string value) { body = std::move(value); }
                     NetworkResult<void> Open(const std::string& method, const std::string& url) {
-                        if (method != "POST" || url != "https://api.tavily.com/search" ||
-                            authorization != "Bearer tvly-host-test" ||
+                        const bool tavily = url == "https://api.tavily.com/search" &&
+                                            authorization == "Bearer tvly-host-test";
+                        const bool firecrawl =
+                            url == "https://api.firecrawl.dev/v2/search" &&
+                            authorization == "Bearer fc-host-test" &&
+                            body.find("\"origin\":\"xiaozhi-esp32\"") != std::string::npos;
+                        if (method != "POST" || !(tavily || firecrawl) ||
                             body.find("tvly-host-test") != std::string::npos ||
+                            body.find("fc-host-test") != std::string::npos ||
                             body.find("\"query\":\"sample\"") == std::string::npos) std::abort();
+                        sample = firecrawl ? kFirecrawlSample : kTavilySample;
                         return {};
                     }
                     NetworkResult<int> Read(char* buffer, size_t size) {
                         if (read) return 0;
                         read = true;
-                        if (kSample.size() > size) std::abort();
-                        std::memcpy(buffer, kSample.data(), kSample.size());
-                        return kSample.size();
+                        if (sample.size() > size) std::abort();
+                        std::memcpy(buffer, sample.data(), sample.size());
+                        return sample.size();
                     }
                     NetworkResult<int> GetStatusCode() { return 200; }
                     void Close() {}
                 private:
-                    static constexpr std::string_view kSample =
+                    static constexpr std::string_view kTavilySample =
                         R"({"answer":"host Tavily result","results":[]})";
+                    static constexpr std::string_view kFirecrawlSample =
+                        R"({"success":true,"data":{"web":[{"title":"Host Firecrawl result",)"
+                        R"("url":"https://example.com/","description":"host snippet"}]}})";
+                    std::string_view sample;
                     bool read = false;
                     std::string authorization, body;
                 };
@@ -239,6 +254,13 @@ class McpServerTest(unittest.TestCase):
                         [](const PropertyList& args) -> ToolResult {
                             return args["value"].value<int>();
                         });
+                    server.AddTool("test.number", "Return number",
+                        PropertyList({Property("value", kPropertyTypeNumber, 0.5, -1.0, 1.0)}),
+                        [](const PropertyList& args) -> ToolResult {
+                            char text[32];
+                            snprintf(text, sizeof(text), "%g", args["value"].value<double>());
+                            return std::string(text);
+                        });
                     server.AddTool("test.image", "Return image", PropertyList(),
                         [](const PropertyList&) -> ToolResult {
                             return new ImageContent("image/jpeg", "abc");
@@ -270,12 +292,38 @@ class McpServerTest(unittest.TestCase):
                             [](const PropertyList&) -> ToolResult { return true; });
                     }
                 }
+                if (mode == "numbers") {
+                    server.AddTool("test.sum_bounds", "Number bounded below by 0.1 + 0.2",
+                        PropertyList({Property("value", kPropertyTypeNumber, 0.1 + 0.2, 1.0)}),
+                        [](const PropertyList&) -> ToolResult { return true; });
+                    // Mixed integer and floating-point literals.
+                    server.AddTool("test.mixed", "Mixed literals",
+                        PropertyList({Property("gain", kPropertyTypeNumber, 0.5, 0, 1),
+                                      Property("lower", kPropertyTypeNumber, 0, 0.5)}),
+                        [](const PropertyList&) -> ToolResult { return true; });
+                }
+                if (mode == "property-api") {
+                    Property gain("gain", kPropertyTypeNumber, 0.0, 1.0);
+                    if (!gain.has_range() || gain.number_min_value() != 0.0 ||
+                        gain.number_max_value() != 1.0) return 1;
+                    Property half("half", kPropertyTypeNumber, 0, 0.5);
+                    if (!half.has_range() || half.number_max_value() != 0.5) return 2;
+                    if (!gain.set_value(1) || gain.value<double>() != 1.0) return 3;
+                    if (gain.set_value(2) || gain.value<double>() != 1.0) return 4;
+                    if (!gain.set_value(0.25) || gain.value<double>() != 0.25) return 5;
+                    Property integer("count", kPropertyTypeInteger, 0, 10);
+                    if (!integer.has_range() || integer.max_value() != 10) return 6;
+                    std::cout << "custom\t{\"property_api\":\"ok\"}\n";
+                    return 0;
+                }
                 if (mode == "oversize") {
                     server.AddTool("oversize", std::string(9000, 'x'), PropertyList(),
                         [](const PropertyList&) -> ToolResult { return true; });
                 }
-                if (mode == "tavily" || mode == "tavily-boot") {
+                if (mode == "tavily" || mode == "tavily-boot" || mode == "firecrawl" ||
+                    mode == "firecrawl-boot") {
                     if (mode == "tavily-boot") saved_tavily_key = "tvly-host-test";
+                    if (mode == "firecrawl-boot") saved_firecrawl_key = "fc-host-test";
                     server.AddCommonTools();
                 }
                 McpServer::ResponseSender sender;
@@ -289,6 +337,10 @@ class McpServerTest(unittest.TestCase):
                     if (request == ":set-key" || request == ":clear-key") {
                         if (McpTools::SaveTavilyApiKey(request == ":set-key" ? "tvly-host-test" : "") !=
                             ESP_OK) std::abort();
+                    } else if (request == ":set-firecrawl-key" || request == ":clear-firecrawl-key") {
+                        if (McpTools::SaveFirecrawlApiKey(
+                                request == ":set-firecrawl-key" ? "fc-host-test" : "") != ESP_OK)
+                            std::abort();
                     } else {
                         server.ParseMessage(request, sender);
                     }
@@ -408,7 +460,36 @@ class McpServerTest(unittest.TestCase):
         response, = self.responses([self.modern(1)], mode="tavily-boot")
         names = [tool["name"] for tool in response["result"]["tools"]]
         self.assertIn("self.tavily.web_search", names)
+        self.assertNotIn("self.firecrawl.web_search", names)
         self.assertNotIn("self.web_search", names)
+
+    def test_firecrawl_registration_tracks_key(self):
+        name = "self.firecrawl.web_search"
+
+        def search(request_id):
+            return self.call(request_id, name, {"query": "sample"})
+
+        responses = self.responses([
+            self.modern(1), search(2), ":set-firecrawl-key", self.modern(3),
+            search(4), ":clear-firecrawl-key", self.modern(5), search(6),
+        ], mode="firecrawl", expected_count=6)
+        by_id = {reply["id"]: reply for reply in responses}
+        self.assertNotIn(name, [tool["name"] for tool in by_id[1]["result"]["tools"]])
+        self.assert_error(by_id[2], 2, -32602, "Unknown tool: " + name)
+        names = [tool["name"] for tool in by_id[3]["result"]["tools"]]
+        self.assertIn(name, names)
+        self.assertNotIn("self.tavily.web_search", names)
+        self.assertNotIn("fc-host-test", json.dumps(by_id[3]))
+        self.assertEqual(by_id[4]["result"]["content"][0]["text"],
+                         "1. Host Firecrawl result\n   URL: https://example.com/\n   host snippet\n")
+        self.assertNotIn(name, [tool["name"] for tool in by_id[5]["result"]["tools"]])
+        self.assert_error(by_id[6], 6, -32602, "Unknown tool: " + name)
+
+    def test_firecrawl_is_registered_at_boot_with_a_saved_key(self):
+        response, = self.responses([self.modern(1)], mode="firecrawl-boot")
+        names = [tool["name"] for tool in response["result"]["tools"]]
+        self.assertIn("self.firecrawl.web_search", names)
+        self.assertNotIn("self.tavily.web_search", names)
 
     @staticmethod
     def modern(request_id, method="tools/list", params=None, capabilities=None):
@@ -588,6 +669,53 @@ class McpServerTest(unittest.TestCase):
             self.modern(2, "tools/call", {"name": "test.integer", "arguments": {"value": 4}})])
         self.assertEqual(bad["error"]["code"], -32602)
         self.assertEqual(good["result"]["content"][0]["text"], "4")
+
+    def test_number_accepts_fractions_within_range(self):
+        legacy, integer, default, modern = self.responses([
+            self.call(1, "test.number", {"value": 0.295}),
+            self.call(2, "test.number", {"value": -1}),
+            self.call(3, "test.number", {}),
+            self.modern(4, "tools/call", {"name": "test.number", "arguments": {"value": 0.25}})])
+        self.assertEqual(legacy["result"]["content"][0]["text"], "0.295")
+        self.assertEqual(integer["result"]["content"][0]["text"], "-1")
+        self.assertEqual(default["result"]["content"][0]["text"], "0.5")
+        self.assertEqual(modern["result"]["content"][0]["text"], "0.25")
+
+    def test_number_rejects_out_of_range_non_finite_and_strings(self):
+        above, below, infinite, text = self.responses([
+            self.call(1, "test.number", {"value": 1.5}),
+            self.call(2, "test.number", {"value": -1.25}),
+            # cJSON reads 1e999 as infinity.
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call",'
+            '"params":{"name":"test.number","arguments":{"value":1e999}}}',
+            self.call(4, "test.number", {"value": "0.5"})])
+        self.assert_error(above, 1, -32602, "Property 'value': value 1.5 exceeds maximum 1")
+        self.assert_error(below, 2, -32602, "Property 'value': value -1.25 is below minimum -1")
+        self.assert_error(infinite, 3, -32602, "Property 'value': value must be a finite number")
+        self.assert_error(text, 4, -32602, "Invalid type for argument: value")
+
+    def test_number_schema(self):
+        listing, = self.responses([self.modern(1)])
+        tool, = [t for t in listing["result"]["tools"] if t["name"] == "test.number"]
+        self.assertEqual(tool["inputSchema"]["properties"]["value"],
+                         {"type": "number", "default": 0.5, "minimum": -1, "maximum": 1})
+        self.assertNotIn("value", tool["inputSchema"].get("required", []))
+
+    def test_number_advertised_bounds_are_accepted(self):
+        listing, = self.responses([self.modern(1)], mode="numbers")
+        tools = {t["name"]: t for t in listing["result"]["tools"]}
+        minimum = tools["test.sum_bounds"]["inputSchema"]["properties"]["value"]["minimum"]
+        self.assertEqual(minimum, 0.1 + 0.2)
+        call, = self.responses([self.call(2, "test.sum_bounds", {"value": minimum})],
+                               mode="numbers")
+        self.assertNotIn("error", call)
+        self.assertEqual(tools["test.mixed"]["inputSchema"]["properties"],
+                         {"gain": {"type": "number", "default": 0.5, "minimum": 0, "maximum": 1},
+                          "lower": {"type": "number", "minimum": 0, "maximum": 0.5}})
+
+    def test_number_property_api(self):
+        result, = self.responses([], mode="property-api", expected_count=1)
+        self.assertEqual(result, {"property_api": "ok"})
 
     def test_modern_image_uses_standard_content_shape(self):
         legacy, modern = self.responses([self.call(1, "test.image", {}),

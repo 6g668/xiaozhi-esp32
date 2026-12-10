@@ -153,6 +153,93 @@ int main() {
         cJSON_AddStringToObject(out, "format_truncated_text", format_big->c_str());
     }
 
+    // ReadJsonClipped: long values are cut across chunks on character and
+    // escape boundaries; short values, keys and structure pass through.
+    StubHttp clip;
+    clip.chunks = {"{\"url\":\"https://a.example/\",\"d\":\"ab", "cdef\\\"gh\\\"ij\"",
+                   ",\"z\":\"\xe4\xb8\xad\xe4\xb8", "\xad\xe4\xb8\xad\",\"e\":\"x\\u00e9y\",\"n\":[1,2]}"};
+    auto read_clip = ReadJsonClipped(clip, 200, 7);
+    cJSON_AddStringToObject(out, "clip_body", read_clip ? read_clip->c_str() : "<err>");
+
+    StubHttp clip_short;
+    clip_short.chunks = {"{\"a\":\"short\",\"b\":\"\\\"q\\\"\"}"};
+    auto read_clip_short = ReadJsonClipped(clip_short, 200, 64);
+    cJSON_AddStringToObject(out, "clip_short", read_clip_short ? read_clip_short->c_str() : "<err>");
+
+    StubHttp clip_big;
+    clip_big.chunks = {"{\"d\":\"" + Repeat("x", 1000), Repeat("y", 1000), Repeat("z", 1000) + "\"}"};
+    auto read_clip_big = ReadJsonClipped(clip_big, 100, 50);
+    cJSON_AddNumberToObject(out, "clip_big_len", read_clip_big ? (double)read_clip_big->size() : -1);
+
+    StubHttp clip_overflow;
+    clip_overflow.chunks = {"[" + Repeat("1,", 100) + "1]"};
+    auto read_clip_overflow = ReadJsonClipped(clip_overflow, 50, 50);
+    cJSON_AddBoolToObject(out, "clip_overflow_is_error", !read_clip_overflow);
+
+    // ReadJsonClipped: a surrogate pair escape is kept or dropped as one unit,
+    // also when a read ends between or inside its two escapes. 2042 bytes plus
+    // the 12-byte pair passes the 2048-byte limit; 2036 plus the pair fits.
+    std::string pair_head = "{\"d\":\"" + Repeat("a", 1018);
+    StubHttp pair_drop;
+    pair_drop.chunks = {pair_head, Repeat("a", 1024), "\\uD83D", "\\uDE00\"}"};
+    auto read_pair_drop =
+        ReadJsonClipped(pair_drop, kMaxWebSearchResponseBytes, kMaxWebSearchStringBytes);
+    cJSON_AddStringToObject(out, "pair_drop", read_pair_drop ? read_pair_drop->c_str() : "<err>");
+    cJSON* pair_drop_json = read_pair_drop ? cJSON_Parse(read_pair_drop->c_str()) : nullptr;
+    cJSON_AddBoolToObject(out, "pair_drop_parses", pair_drop_json != nullptr);
+    cJSON_Delete(pair_drop_json);
+
+    StubHttp pair_keep;
+    pair_keep.chunks = {pair_head, Repeat("a", 1018) + "\\uD8", "3D\\uDE", "00\"}"};
+    auto read_pair_keep =
+        ReadJsonClipped(pair_keep, kMaxWebSearchResponseBytes, kMaxWebSearchStringBytes);
+    cJSON_AddStringToObject(out, "pair_keep", read_pair_keep ? read_pair_keep->c_str() : "<err>");
+
+    // Lone surrogate escapes are dropped, one byte per read.
+    StubHttp lone;
+    std::string lone_json =
+        "{\"d\":\"x\\uD83Dy\",\"e\":\"\\uD83D\",\"f\":\"\\uDE00z\","
+        "\"g\":\"\\uD83D\\u0041\\uD83D\\n\\uD83D\\uD83D\\uDE00\"}";
+    for (char ch : lone_json) {
+        lone.chunks.push_back(std::string(1, ch));
+    }
+    auto read_lone = ReadJsonClipped(lone, 200, 64);
+    cJSON_AddStringToObject(out, "lone", read_lone ? read_lone->c_str() : "<err>");
+    cJSON* lone_json_parsed = read_lone ? cJSON_Parse(read_lone->c_str()) : nullptr;
+    cJSON_AddBoolToObject(out, "lone_parses", lone_json_parsed != nullptr);
+    cJSON_Delete(lone_json_parsed);
+
+    // The string limit never cuts inside an escape, and a body that ends
+    // inside an escape keeps none of it.
+    StubHttp escape_limit;
+    escape_limit.chunks = {
+        "{\"a\":\"abcdef\\u00e9\",\"b\":\"\\uD83D\\uDE00\",\"c\":\"x\\u00e9\"}"};
+    auto read_escape_limit = ReadJsonClipped(escape_limit, 200, 11);
+    cJSON_AddStringToObject(out, "escape_limit",
+                            read_escape_limit ? read_escape_limit->c_str() : "<err>");
+
+    StubHttp escape_end;
+    escape_end.chunks = {"{\"d\":\"ab\\uD8"};
+    auto read_escape_end = ReadJsonClipped(escape_end, 200, 64);
+    cJSON_AddStringToObject(out, "escape_end", read_escape_end ? read_escape_end->c_str() : "<err>");
+
+    // FormatFirecrawlSearchResults: parse error, missing data, web results.
+    auto firecrawl_error = FormatFirecrawlSearchResults("not json {", "nothing");
+    cJSON_AddBoolToObject(out, "firecrawl_parse_is_error", !firecrawl_error);
+    cJSON_AddStringToObject(out, "firecrawl_parse_msg",
+                            firecrawl_error ? "" : firecrawl_error.error().c_str());
+
+    auto firecrawl_empty = FormatFirecrawlSearchResults("{\"success\":true}", "nothing");
+    cJSON_AddStringToObject(out, "firecrawl_empty",
+                            firecrawl_empty ? firecrawl_empty->c_str() : "<err>");
+
+    std::string firecrawl =
+        "{\"success\":true,\"data\":{\"web\":[{\"title\":\"First\",\"url\":\"https://a.example/\","
+        "\"description\":\"a" + Repeat("\xe4\xb8\xad", 100) + "\"},"
+        "{\"title\":\"Second\",\"url\":\"https://b.example/\",\"description\":\"short\"}]}}";
+    auto firecrawl_web = FormatFirecrawlSearchResults(firecrawl, "web");
+    cJSON_AddStringToObject(out, "firecrawl_web", firecrawl_web ? firecrawl_web->c_str() : "<err>");
+
     char* printed = cJSON_PrintUnformatted(out);
     puts(printed);
     free(printed);
@@ -249,6 +336,34 @@ class WebSearchFormatTest(unittest.TestCase):
         text = r["format_truncated_text"]
         text.encode("utf-8").decode("utf-8", "strict")
         self.assertNotIn("\ufffd", text)
+
+    def test_read_json_clipped(self):
+        r = self.results
+        self.assertEqual(json.loads(r["clip_body"]), {
+            "url": "https:/", "d": "abcdef", "z": "中中", "e": "x\u00e9", "n": [1, 2]})
+        self.assertEqual(json.loads(r["clip_short"]), {"a": "short", "b": '"q"'})
+        self.assertEqual(r["clip_big_len"], len('{"d":""}') + 50)
+        self.assertTrue(r["clip_overflow_is_error"])
+
+    def test_read_json_clipped_surrogate_pairs(self):
+        r = self.results
+        self.assertTrue(r["pair_drop_parses"])
+        self.assertEqual(json.loads(r["pair_drop"]), {"d": "a" * 2042})
+        self.assertEqual(json.loads(r["pair_keep"]), {"d": "a" * 2036 + "\U0001F600"})
+        self.assertTrue(r["lone_parses"])
+        self.assertEqual(json.loads(r["lone"]), {"d": "xy", "e": "", "f": "z", "g": "A\n\U0001F600"})
+        self.assertEqual(json.loads(r["escape_limit"]), {"a": "abcdef", "b": "", "c": "x\u00e9"})
+        self.assertEqual(r["escape_end"], '{"d":"ab')
+
+    def test_firecrawl_results(self):
+        r = self.results
+        self.assertTrue(r["firecrawl_parse_is_error"])
+        self.assertEqual(r["firecrawl_parse_msg"], "Failed to parse Firecrawl response")
+        self.assertEqual(r["firecrawl_empty"], "No results found for: nothing")
+        text = r["firecrawl_web"]
+        self.assertNotIn("Answer:", text)
+        self.assertTrue(text.startswith("1. First\n   URL: https://a.example/\n   a" + "中" * 99 + "...\n"))
+        self.assertTrue(text.endswith("\n---\n2. Second\n   URL: https://b.example/\n   short\n"))
 
 
 if __name__ == "__main__":

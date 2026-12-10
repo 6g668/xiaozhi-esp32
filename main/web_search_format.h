@@ -2,6 +2,7 @@
 #define WEB_SEARCH_FORMAT_H_
 
 #include <cstddef>
+#include <cstdlib>
 #include <expected>
 #include <string>
 
@@ -11,6 +12,10 @@
 // results; the cap keeps a hostile or broken endpoint from exhausting the
 // heap on boards without PSRAM.
 inline constexpr size_t kMaxWebSearchResponseBytes = 16384;
+
+// Longest string value ReadJsonClipped keeps. Firecrawl descriptions can hold
+// whole pages of text, while the tool output only shows a short snippet.
+inline constexpr size_t kMaxWebSearchStringBytes = 2048;
 
 // Truncate to at most max_bytes without splitting a UTF-8 character: when the
 // cut lands inside a multibyte sequence, the partial character is dropped.
@@ -48,33 +53,139 @@ std::expected<std::string, std::string> ReadBounded(HttpT& http, size_t max_byte
     }
 }
 
-// Parse a Tavily search response and format it as tool output text. Snippet
+// Read a JSON response body like ReadBounded, but keep at most
+// max_string_bytes of every string value. Long values are cut while streaming,
+// on a UTF-8 character or escape sequence boundary, so long page text neither
+// counts against max_bytes nor needs heap. A UTF-16 surrogate pair escape is
+// kept or dropped as one unit, and a lone surrogate escape is dropped, so the
+// kept body still parses.
+template <typename HttpT>
+std::expected<std::string, std::string> ReadJsonClipped(HttpT& http, size_t max_bytes,
+                                                        size_t max_string_bytes) {
+    std::string body;
+    char buffer[1024];
+    bool in_string = false;
+    bool clipping = false;
+    size_t kept = 0;
+    // Escape sequence being read. It starts with a held high surrogate while
+    // the next escape decides whether that surrogate has a pair.
+    std::string escape;
+    auto overflow = [&]() -> std::expected<std::string, std::string> {
+        return std::unexpected("Response body exceeds " + std::to_string(max_bytes) + " bytes");
+    };
+    auto keep = [&](const std::string& text) {
+        clipping = clipping || kept + text.size() > max_string_bytes;
+        if (clipping) {
+            return true;
+        }
+        if (body.size() + text.size() > max_bytes) {
+            return false;
+        }
+        body += text;
+        kept += text.size();
+        return true;
+    };
+    auto escape_code = [&](size_t offset) {
+        return static_cast<unsigned>(
+            std::strtoul(escape.substr(offset + 2, 4).c_str(), nullptr, 16));
+    };
+    auto is_high = [](unsigned code) { return code >= 0xD800 && code <= 0xDBFF; };
+    auto is_low = [](unsigned code) { return code >= 0xDC00 && code <= 0xDFFF; };
+    while (true) {
+        auto read = http.Read(buffer, sizeof(buffer));
+        if (!read) {
+            return std::unexpected("Failed to read response body: " + read.error().ToString());
+        }
+        if (*read == 0) {
+            return body;
+        }
+        for (int i = 0; i < *read; i++) {
+            const char c = buffer[i];
+            const auto byte = static_cast<unsigned char>(c);
+            if (!in_string) {
+                in_string = c == '"';
+                clipping = false;
+                kept = 0;
+                if (body.size() >= max_bytes) {
+                    return overflow();
+                }
+                body.push_back(c);
+                continue;
+            }
+            if (escape.size() == 6 && c != '\\') {
+                escape.clear();
+            } else if (!escape.empty() || c == '\\') {
+                escape.push_back(c);
+                while (escape.size() >= 2) {
+                    if (escape[1] != 'u') {
+                        if (!keep(escape)) {
+                            return overflow();
+                        }
+                        escape.clear();
+                    } else if (escape.size() < 6) {
+                        break;
+                    } else if (is_high(escape_code(0))) {
+                        if (escape.size() < 12 && (escape.size() < 8 || escape[7] == 'u')) {
+                            break;
+                        }
+                        if (escape.size() == 12 && is_low(escape_code(6))) {
+                            if (!keep(escape)) {
+                                return overflow();
+                            }
+                            escape.clear();
+                        } else {
+                            escape.erase(0, 6);
+                        }
+                    } else {
+                        if (!is_low(escape_code(0)) && !keep(escape)) {
+                            return overflow();
+                        }
+                        escape.clear();
+                    }
+                }
+                continue;
+            }
+            if (c == '"') {
+                in_string = false;
+            } else if ((byte & 0xC0) != 0x80) {
+                const size_t unit = byte < 0x80 ? 1 : byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4;
+                clipping = clipping || kept + unit > max_string_bytes;
+            }
+            if (in_string && clipping) {
+                continue;
+            }
+            if (body.size() >= max_bytes) {
+                return overflow();
+            }
+            body.push_back(c);
+            if (in_string) {
+                kept++;
+            }
+        }
+    }
+}
+
+// Format an optional answer and a result array as tool output text. Snippet
 // and result truncation happen on UTF-8 character boundaries so the MCP reply
 // always decodes.
-inline std::expected<std::string, std::string> FormatWebSearchResults(
-    const std::string& response_json, const std::string& query) {
+inline std::string FormatSearchResultItems(cJSON* answer, cJSON* results, const char* snippet_key,
+                                           const std::string& query) {
     constexpr size_t kSnippetMaxBytes = 300;
     constexpr size_t kResultMaxBytes = 5000;
-    cJSON *resp_json = cJSON_Parse(response_json.c_str());
-    if (!resp_json) {
-        return std::unexpected("Failed to parse Tavily response");
-    }
     std::string result;
 
-    cJSON *answer = cJSON_GetObjectItem(resp_json, "answer");
     if (cJSON_IsString(answer) && answer->valuestring) {
         result += "Answer: ";
         result += answer->valuestring;
         result += "\n\n";
     }
-    cJSON *results = cJSON_GetObjectItem(resp_json, "results");
     if (cJSON_IsArray(results)) {
         int count = cJSON_GetArraySize(results);
         for (int i = 0; i < count; i++) {
             cJSON *item = cJSON_GetArrayItem(results, i);
             cJSON *title = cJSON_GetObjectItem(item, "title");
             cJSON *url = cJSON_GetObjectItem(item, "url");
-            cJSON *content = cJSON_GetObjectItem(item, "content");
+            cJSON *content = cJSON_GetObjectItem(item, snippet_key);
             if (i > 0) result += "\n---\n";
             result += std::to_string(i + 1) + ". ";
             if (cJSON_IsString(title) && title->valuestring) {
@@ -98,7 +209,6 @@ inline std::expected<std::string, std::string> FormatWebSearchResults(
             }
         }
     }
-    cJSON_Delete(resp_json);
 
     if (result.empty()) {
         result = "No results found for: " + query;
@@ -107,6 +217,34 @@ inline std::expected<std::string, std::string> FormatWebSearchResults(
         result = TruncateUtf8(result, kResultMaxBytes);
         result += "\n... (truncated)";
     }
+    return result;
+}
+
+// Parse a Tavily search response and format it as tool output text.
+inline std::expected<std::string, std::string> FormatWebSearchResults(
+    const std::string& response_json, const std::string& query) {
+    cJSON* resp_json = cJSON_Parse(response_json.c_str());
+    if (!resp_json) {
+        return std::unexpected("Failed to parse Tavily response");
+    }
+    auto result =
+        FormatSearchResultItems(cJSON_GetObjectItem(resp_json, "answer"),
+                                cJSON_GetObjectItem(resp_json, "results"), "content", query);
+    cJSON_Delete(resp_json);
+    return result;
+}
+
+// Parse a Firecrawl /v2/search response and format its web results.
+inline std::expected<std::string, std::string> FormatFirecrawlSearchResults(
+    const std::string& response_json, const std::string& query) {
+    cJSON* resp_json = cJSON_Parse(response_json.c_str());
+    if (!resp_json) {
+        return std::unexpected("Failed to parse Firecrawl response");
+    }
+    cJSON* data = cJSON_GetObjectItem(resp_json, "data");
+    auto result =
+        FormatSearchResultItems(nullptr, cJSON_GetObjectItem(data, "web"), "description", query);
+    cJSON_Delete(resp_json);
     return result;
 }
 

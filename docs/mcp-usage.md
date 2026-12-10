@@ -42,7 +42,7 @@ void AddUserOnlyTool(
 
 - `name` - unique identifier. A `module.action` naming style works well.
 - `description` - natural-language description; used by the AI to decide when to call the tool.
-- `properties` - input parameters. Supported property types are boolean, integer, and string, with optional min/max and default values.
+- `properties` - input parameters. Supported property types are boolean, integer, number, and string, with optional min/max and default values. A `kPropertyTypeNumber` property is a JSON Schema `number`: it accepts any finite value, including fractions, and the callback reads it with `value<double>()`, for example `Property("gain", kPropertyTypeNumber, 0.0, 1.0)`.
 - `callback` - implementation. Return values may be `bool`, `int`, or `std::string`.
 
 ## Example (ESP-Hi)
@@ -107,10 +107,11 @@ A tool registered this way will not appear in a regular `tools/list` response. T
 | `self.screen.set_theme` | Switch UI theme (`theme`: `"light"` or `"dark"`), when LVGL is enabled. |
 | `self.camera.take_photo` | Take a picture with the on-board camera (when the board has one) and answer the given `question` about it. |
 | `self.tavily.web_search` | Search with Tavily using a `query`. Available when a Tavily API key is configured on the device. |
+| `self.firecrawl.web_search` | Search with Firecrawl using a `query`. Available when a Firecrawl API key is configured on the device. |
 
 Board-specific tools are appended after these by each board's `InitializeTools()`.
 
-On devices with a Wi-Fi provisioning page, open **Advanced → Tavily** and save a **Tavily API Key** to enable the tool. Clear and save the field to disable it. The gateway can discover the updated tool list when the device reconnects after provisioning.
+On devices with a Wi-Fi provisioning page, open **Advanced → Tavily** and save a **Tavily API Key** to enable the tool, or open **Advanced → Firecrawl** and save a **Firecrawl API Key** for the Firecrawl tool. Clear and save a field to disable its tool. The gateway can discover the updated tool list when the device reconnects after provisioning.
 
 ### User-only tools - from `AddUserOnlyTools`
 
