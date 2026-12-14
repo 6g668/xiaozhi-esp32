@@ -1,9 +1,0 @@
-{
-    "type": "jm-s3-diy",
-    "target": "esp32s3",
-    "builds": [
-        {
-            "name": "jm-s3-diy"
-        }
-    ]
-}
