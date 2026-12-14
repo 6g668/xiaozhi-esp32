@@ -175,9 +175,6 @@ choice BOARD_TYPE
     config BOARD_TYPE_BREAD_COMPACT_WIFI
         bool "Bread Compact Wi-Fi (面包板)"
         depends on IDF_TARGET_ESP32S3
-    config BOARD_TYPE_JM_S3_DIY
-        bool "JM S3 DIY (S3 N16R8 + INMP441 + MAX98357A + SPI SH1106)"
-        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_BREAD_COMPACT_WIFI_LCD
         bool "Bread Compact Wi-Fi + LCD (面包板)"
         depends on IDF_TARGET_ESP32S3
@@ -279,6 +276,9 @@ choice BOARD_TYPE
         depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_JIUCHUAN
         bool "Jiuchuan ESP32-S3 (九川智能)"
+        depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_JM_S3_DIY
+        bool "JM S3 DIY (S3 N16R8 + INMP441 + MAX98357A + SPI SH1106)"
         depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_KEVIN_BOX_2
         bool "Kevin Box 2"
