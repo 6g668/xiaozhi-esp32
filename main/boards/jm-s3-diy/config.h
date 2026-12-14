@@ -1,3 +1,4 @@
+// ci: trigger jm-s3-diy build
 #ifndef _BOARD_CONFIG_H_
 #define _BOARD_CONFIG_H_
 
