@@ -21,6 +21,10 @@
 #define MODE_SW_A  GPIO_NUM_21
 #define MODE_SW_B  GPIO_NUM_47
 
+#define MODE_XIAOZHI  1
+#define MODE_RADIO    2
+#define MODE_SPECTRUM 3
+
 class JmS3DiyBoard : public WifiBoard {
 private:
     Button boot_button_;
@@ -42,20 +46,41 @@ private:
     int ReadMode() {
         int a = gpio_get_level(MODE_SW_A);
         int b = gpio_get_level(MODE_SW_B);
-        if (a == 1 && b == 1) return 1;   // 小智对话（默认）
-        if (a == 0 && b == 1) return 2;   // 网络收音机
-        if (a == 1 && b == 0) return 3;   // 频谱仪
-        return (last_mode_ > 0) ? last_mode_ : 1;  // 0/0 非法，保持上一档
+        if (a == 1 && b == 1) return MODE_XIAOZHI;
+        if (a == 0 && b == 1) return MODE_RADIO;
+        if (a == 1 && b == 0) return MODE_SPECTRUM;
+        return (last_mode_ > 0) ? last_mode_ : MODE_XIAOZHI;  // 0/0 非法，保持上一档
+    }
+
+    static const char* ModeName(int m) {
+        if (m == MODE_RADIO) return "radio";
+        if (m == MODE_SPECTRUM) return "spectrum";
+        return "xiaozhi";
+    }
+
+    // 把当前档位打到屏幕上（SetChatMessage 内部自带 LVGL 锁，可跨任务调用）
+    void ShowModeOnScreen(int m) {
+        if (display_ == nullptr) return;
+        if (m == MODE_RADIO) {
+            display_->SetChatMessage("mode", "RADIO");
+        } else if (m == MODE_SPECTRUM) {
+            display_->SetChatMessage("mode", "SPECTRUM");
+        } else {
+            display_->SetChatMessage("mode", "XIAOZHI");
+        }
     }
 
     static void ModePollTask(void* arg) {
         auto* self = static_cast<JmS3DiyBoard*>(arg);
+        int tick = 0;
         while (true) {
             int m = self->ReadMode();
             if (m != self->last_mode_) {
                 self->last_mode_ = m;
-                const char* name = (m == 1) ? "xiaozhi" : ((m == 2) ? "radio" : "spectrum");
-                ESP_LOGI(TAG, "mode switch -> %d (%s)", m, name);
+                ESP_LOGI(TAG, "mode switch -> %d (%s)", m, ModeName(m));
+                self->ShowModeOnScreen(m);
+            } else if (m != MODE_XIAOZHI && (++tick % 5) == 0) {
+                self->ShowModeOnScreen(m);  // 约每秒重绘一次，防止被小智的状态文字盖掉
             }
             vTaskDelay(pdMS_TO_TICKS(200));
         }
@@ -130,7 +155,7 @@ public:
     JmS3DiyBoard() : boot_button_(BOOT_BUTTON_GPIO) {
         InitializeDisplaySpi();
         InitializeModeSwitch();
-        xTaskCreate(ModePollTask, "mode_poll", 3072, this, 3, nullptr);
+        xTaskCreate(ModePollTask, "mode_poll", 3584, this, 3, nullptr);
         InitializeButtons();
     }
 
