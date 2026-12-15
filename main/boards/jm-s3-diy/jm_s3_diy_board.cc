@@ -61,6 +61,13 @@ private:
         }
         esp_lcd_panel_invert_color(panel_, false);
         esp_lcd_panel_disp_on_off(panel_, true);
+                // SH1106 垂直对齐补偿：start_line 控制显存哪一行显示在屏幕最顶行
+        uint8_t start_line = 0;
+        esp_lcd_panel_io_tx_param(panel_io_, 0x40 | (start_line & 0x3F), NULL, 0);
+        // com_offset 让整幅画面上下平移（0~63）
+        uint8_t com_offset = 16;
+        esp_lcd_panel_io_tx_param(panel_io_, 0xD3, &com_offset, 1);
+
 
         display_ = new OledDisplay(panel_io_, panel_,
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
