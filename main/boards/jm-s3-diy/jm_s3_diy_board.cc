@@ -1,3 +1,6 @@
+// jm-s3-diy: ESP32-S3 N16R8 + INMP441 + MAX98357A + SH1106 (7pin SPI)
+// mode switch: GPIO21/GPIO47 内部上拉，公共端接 GND
+//   1/1 = 小智   0/1 = 网络收音机   1/0 = 频谱仪
 #include "wifi_board.h"
 #include "codecs/no_audio_codec.h"
 #include "display/oled_display.h"
@@ -20,6 +23,7 @@
 #include <sys/time.h>
 #include <netdb.h>
 #include <unistd.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -28,8 +32,6 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 
 #define TAG "JmS3Diy"
 
-// 模式开关：公共端接 GND，两个侧脚各接一个 GPIO，内部上拉
-// 1/1 = 小智（都不接）  0/1 = 网络收音机（21 接地）  1/0 = 频谱仪（47 接地）
 #define MODE_SW_A  GPIO_NUM_21
 #define MODE_SW_B  GPIO_NUM_47
 
@@ -37,13 +39,12 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 #define MODE_RADIO    2
 #define MODE_SPECTRUM 3
 
-// 天气：Open-Meteo，江门
 #define WEATHER_HOST "api.open-meteo.com"
 #define WEATHER_PATH "/v1/forecast?latitude=22.58&longitude=113.08&current=temperature_2m,relative_humidity_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FShanghai&forecast_days=1"
 
-#define HOME_IDLE_MS      8000      // 空闲多久后切到日历页
-#define WEATHER_OK_US     (600LL * 1000 * 1000)   // 天气刷新间隔：10 分钟
-#define WEATHER_RETRY_US  (60LL * 1000 * 1000)    // 失败重试：1 分钟
+#define HOME_IDLE_MS      8000
+#define WEATHER_OK_US     (600LL * 1000 * 1000)
+#define WEATHER_RETRY_US  (60LL * 1000 * 1000)
 
 class JmS3DiyBoard : public WifiBoard {
 private:
@@ -55,7 +56,6 @@ private:
     int last_mode_ = -1;
     volatile int mode_ = MODE_XIAOZHI;
 
-    // ---- 自建页面 ----
     lv_obj_t* orig_scr_ = nullptr;
     lv_obj_t* home_scr_ = nullptr;
     lv_obj_t* page_scr_ = nullptr;
@@ -111,9 +111,12 @@ private:
     // ==================== 自建页面 ====================
     static lv_obj_t* MakeLabel(lv_obj_t* parent, int y, const char* text) {
         lv_obj_t* l = lv_label_create(parent);
-        lv_obj_set_pos(l, 2, y);
-        lv_label_set_text(l, text);
+        lv_obj_set_width(l, 128);
+        lv_obj_set_pos(l, 0, y);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(l, &BUILTIN_TEXT_FONT, 0);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
+        lv_label_set_text(l, text);
         return l;
     }
 
@@ -154,6 +157,7 @@ private:
         cur = t;
         if (lvgl_port_lock(0)) {
             lv_label_set_text(page_label_, t);
+            lv_obj_invalidate(page_scr_);
             lvgl_port_unlock();
         }
     }
@@ -174,33 +178,33 @@ private:
         if (lbl_l1_ == nullptr) return;
         if (!lvgl_port_lock(0)) return;
 
-        char buf[32];
+        char b1[32], b2[32], b3[32];
         time_t now = time(nullptr);
         struct tm tmv;
         localtime_r(&now, &tmv);
         static const char* WD[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
         if (tmv.tm_year < 120) {
-            snprintf(buf, sizeof(buf), "--:-- --- --");
+            snprintf(b1, sizeof(b1), "--:-- --- --");
         } else {
-            snprintf(buf, sizeof(buf), "%02d:%02d %s %02d",
+            snprintf(b1, sizeof(b1), "%02d:%02d %s %02d",
                      tmv.tm_hour, tmv.tm_min, WD[tmv.tm_wday % 7], tmv.tm_mday);
         }
-        lv_label_set_text(lbl_l1_, buf);
-
         if (w_code_ >= 0) {
-            snprintf(buf, sizeof(buf), "%dC %s %d%%", w_temp_, CodeText(w_code_), w_hum_);
+            snprintf(b2, sizeof(b2), "%dC %s %d%%", w_temp_, CodeText(w_code_), w_hum_);
+            snprintf(b3, sizeof(b3), "JIANGMEN H%d L%d", w_max_, w_min_);
         } else {
-            snprintf(buf, sizeof(buf), "--C NET WAIT");
+            snprintf(b2, sizeof(b2), "--C NET WAIT");
+            snprintf(b3, sizeof(b3), "JIANGMEN");
         }
-        lv_label_set_text(lbl_l2_, buf);
 
-        if (w_code_ >= 0) {
-            snprintf(buf, sizeof(buf), "JIANGMEN H%d L%d", w_max_, w_min_);
-        } else {
-            snprintf(buf, sizeof(buf), "JIANGMEN");
+        static char last1[32] = "", last2[32] = "", last3[32] = "";
+        bool changed = false;
+        if (strcmp(last1, b1) != 0) { strcpy(last1, b1); lv_label_set_text(lbl_l1_, b1); changed = true; }
+        if (strcmp(last2, b2) != 0) { strcpy(last2, b2); lv_label_set_text(lbl_l2_, b2); changed = true; }
+        if (strcmp(last3, b3) != 0) { strcpy(last3, b3); lv_label_set_text(lbl_l3_, b3); changed = true; }
+        if (changed) {
+            lv_obj_invalidate(home_scr_);
         }
-        lv_label_set_text(lbl_l3_, buf);
-
         lvgl_port_unlock();
     }
 
@@ -291,7 +295,8 @@ private:
                 }
             }
             cJSON_Delete(root);
-            ESP_LOGI(TAG, "weather %dC %s hum%d H%d L%d", w_temp_, CodeText(w_code_), w_hum_, w_max_, w_min_);
+            ESP_LOGI(TAG, "weather %dC %s hum%d H%d L%d",
+                     w_temp_, CodeText(w_code_), w_hum_, w_max_, w_min_);
         }
         free(json);
     }
@@ -321,8 +326,10 @@ private:
         if (want != nullptr && want != cur_scr_) {
             if (lvgl_port_lock(0)) {
                 lv_screen_load(want);
+                lv_obj_invalidate(want);
                 lvgl_port_unlock();
                 cur_scr_ = want;
+                ESP_LOGI(TAG, "screen switched");
             }
         }
 
@@ -395,6 +402,17 @@ private:
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
         esp_lcd_panel_mirror(panel_, true, true);
+
+        // 关键：LVGL 切成整屏渲染，保证每次刷屏区域都是 128x64（8 行对齐）
+        // SH1106 驱动对非 8 倍数行会直接拒画，局部刷新会导致画面错页/回卷
+        if (lvgl_port_lock(0)) {
+            lv_display_t* disp = lv_display_get_default();
+            if (disp != nullptr) {
+                lv_display_set_render_mode(disp, LV_DISPLAY_RENDER_MODE_FULL);
+                ESP_LOGI(TAG, "lvgl render mode = FULL");
+            }
+            lvgl_port_unlock();
+        }
         ESP_LOGI(TAG, "SH1106 SPI ready");
     }
 
@@ -412,8 +430,6 @@ private:
 public:
     JmS3DiyBoard() : boot_button_(BOOT_BUTTON_GPIO) {
         InitializeDisplaySpi();
-        setenv("TZ", "CST-8", 1);
-        tzset();
         InitUi();
         InitializeModeSwitch();
         xTaskCreate(ModePollTask, "mode_poll", 3072, this, 3, nullptr);
