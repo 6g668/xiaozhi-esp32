@@ -1,4 +1,3 @@
-// build: mode machine skeleton
 #include "wifi_board.h"
 #include "codecs/no_audio_codec.h"
 #include "display/oled_display.h"
@@ -6,6 +5,8 @@
 #include "button.h"
 #include "config.h"
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_lvgl_port.h>
 #include <driver/spi_master.h>
 #include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
@@ -14,6 +15,16 @@
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_sh1106.h>
+#include <cJSON.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 
 #define TAG "JmS3Diy"
 
@@ -26,14 +37,39 @@
 #define MODE_RADIO    2
 #define MODE_SPECTRUM 3
 
+// 天气：Open-Meteo，江门
+#define WEATHER_HOST "api.open-meteo.com"
+#define WEATHER_PATH "/v1/forecast?latitude=22.58&longitude=113.08&current=temperature_2m,relative_humidity_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FShanghai&forecast_days=1"
+
+#define HOME_IDLE_MS      8000      // 空闲多久后切到日历页
+#define WEATHER_OK_US     (600LL * 1000 * 1000)   // 天气刷新间隔：10 分钟
+#define WEATHER_RETRY_US  (60LL * 1000 * 1000)    // 失败重试：1 分钟
+
 class JmS3DiyBoard : public WifiBoard {
 private:
     Button boot_button_;
     Display* display_ = nullptr;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
-    int last_mode_ = -1;
 
+    int last_mode_ = -1;
+    volatile int mode_ = MODE_XIAOZHI;
+
+    // ---- 自建页面 ----
+    lv_obj_t* orig_scr_ = nullptr;
+    lv_obj_t* home_scr_ = nullptr;
+    lv_obj_t* page_scr_ = nullptr;
+    lv_obj_t* lbl_l1_ = nullptr;
+    lv_obj_t* lbl_l2_ = nullptr;
+    lv_obj_t* lbl_l3_ = nullptr;
+    lv_obj_t* page_label_ = nullptr;
+    lv_obj_t* cur_scr_ = nullptr;
+
+    int idle_ms_ = 0;
+    int w_temp_ = 0, w_hum_ = 0, w_code_ = -1, w_max_ = 0, w_min_ = 0;
+    int64_t w_last_us_ = 0;
+
+    // ==================== 模式开关 ====================
     void InitializeModeSwitch() {
         gpio_config_t io_conf = {};
         io_conf.pin_bit_mask = (1ULL << MODE_SW_A) | (1ULL << MODE_SW_B);
@@ -50,7 +86,7 @@ private:
         if (a == 1 && b == 1) return MODE_XIAOZHI;
         if (a == 0 && b == 1) return MODE_RADIO;
         if (a == 1 && b == 0) return MODE_SPECTRUM;
-        return (last_mode_ > 0) ? last_mode_ : MODE_XIAOZHI;  // 0/0 非法，保持上一档
+        return (last_mode_ > 0) ? last_mode_ : MODE_XIAOZHI;
     }
 
     static const char* ModeName(int m) {
@@ -59,34 +95,257 @@ private:
         return "xiaozhi";
     }
 
-    // 把当前档位打到屏幕上（SetChatMessage 内部自带 LVGL 锁，可跨任务调用）
-    void ShowModeOnScreen(int m) {
-        if (display_ == nullptr) return;
-        if (m == MODE_RADIO) {
-            display_->SetChatMessage("mode", "RADIO");
-        } else if (m == MODE_SPECTRUM) {
-            display_->SetChatMessage("mode", "SPECTRUM");
-        } else {
-            display_->SetChatMessage("mode", "XIAOZHI");
-        }
-    }
-
     static void ModePollTask(void* arg) {
         auto* self = static_cast<JmS3DiyBoard*>(arg);
-        int tick = 0;
         while (true) {
             int m = self->ReadMode();
             if (m != self->last_mode_) {
                 self->last_mode_ = m;
+                self->mode_ = m;
                 ESP_LOGI(TAG, "mode switch -> %d (%s)", m, ModeName(m));
-                self->ShowModeOnScreen(m);
-            } else if (m != MODE_XIAOZHI && (++tick % 5) == 0) {
-                self->ShowModeOnScreen(m);  // 约每秒重绘一次，防止被小智的状态文字盖掉
             }
             vTaskDelay(pdMS_TO_TICKS(200));
         }
     }
 
+    // ==================== 自建页面 ====================
+    static lv_obj_t* MakeLabel(lv_obj_t* parent, int y, const char* text) {
+        lv_obj_t* l = lv_label_create(parent);
+        lv_obj_set_pos(l, 2, y);
+        lv_label_set_text(l, text);
+        lv_obj_set_style_text_font(l, &BUILTIN_TEXT_FONT, 0);
+        return l;
+    }
+
+    static lv_obj_t* MakeScreen() {
+        lv_obj_t* s = lv_obj_create(NULL);
+        lv_obj_set_style_bg_color(s, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_color(s, lv_color_white(), 0);
+        lv_obj_set_style_text_font(s, &BUILTIN_TEXT_FONT, 0);
+        lv_obj_clear_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+        return s;
+    }
+
+    void InitUi() {
+        if (display_ == nullptr) return;
+        if (!lvgl_port_lock(0)) {
+            ESP_LOGE(TAG, "lvgl lock failed, ui skipped");
+            return;
+        }
+        orig_scr_ = lv_screen_active();
+
+        home_scr_ = MakeScreen();
+        lbl_l1_ = MakeLabel(home_scr_, 0, "--:-- --- --");
+        lbl_l2_ = MakeLabel(home_scr_, 20, "--C NET WAIT");
+        lbl_l3_ = MakeLabel(home_scr_, 40, "JIANGMEN");
+
+        page_scr_ = MakeScreen();
+        page_label_ = MakeLabel(page_scr_, 24, "WAIT");
+
+        cur_scr_ = orig_scr_;
+        lvgl_port_unlock();
+        ESP_LOGI(TAG, "home ui ready");
+    }
+
+    void SetPageText(const char* t) {
+        static const char* cur = "";
+        if (strcmp(cur, t) == 0) return;
+        cur = t;
+        if (lvgl_port_lock(0)) {
+            lv_label_set_text(page_label_, t);
+            lvgl_port_unlock();
+        }
+    }
+
+    static const char* CodeText(int c) {
+        if (c == 0) return "CLEAR";
+        if (c >= 1 && c <= 3) return "CLOUDY";
+        if (c == 45 || c == 48) return "FOG";
+        if (c >= 51 && c <= 57) return "DRIZZLE";
+        if (c >= 61 && c <= 67) return "RAIN";
+        if (c >= 71 && c <= 77) return "SNOW";
+        if (c >= 80 && c <= 82) return "SHOWERS";
+        if (c >= 95) return "STORM";
+        return "N/A";
+    }
+
+    void RefreshHome() {
+        if (lbl_l1_ == nullptr) return;
+        if (!lvgl_port_lock(0)) return;
+
+        char buf[32];
+        time_t now = time(nullptr);
+        struct tm tmv;
+        localtime_r(&now, &tmv);
+        static const char* WD[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+        if (tmv.tm_year < 120) {
+            snprintf(buf, sizeof(buf), "--:-- --- --");
+        } else {
+            snprintf(buf, sizeof(buf), "%02d:%02d %s %02d",
+                     tmv.tm_hour, tmv.tm_min, WD[tmv.tm_wday % 7], tmv.tm_mday);
+        }
+        lv_label_set_text(lbl_l1_, buf);
+
+        if (w_code_ >= 0) {
+            snprintf(buf, sizeof(buf), "%dC %s %d%%", w_temp_, CodeText(w_code_), w_hum_);
+        } else {
+            snprintf(buf, sizeof(buf), "--C NET WAIT");
+        }
+        lv_label_set_text(lbl_l2_, buf);
+
+        if (w_code_ >= 0) {
+            snprintf(buf, sizeof(buf), "JIANGMEN H%d L%d", w_max_, w_min_);
+        } else {
+            snprintf(buf, sizeof(buf), "JIANGMEN");
+        }
+        lv_label_set_text(lbl_l3_, buf);
+
+        lvgl_port_unlock();
+    }
+
+    // ==================== 天气（裸 socket 最小 HTTP）====================
+    bool HttpGetJson(const char* host, const char* path, char* out, int out_len) {
+        struct addrinfo hints = {};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = nullptr;
+        if (getaddrinfo(host, "80", &hints, &res) != 0 || res == nullptr) {
+            ESP_LOGW(TAG, "weather dns failed");
+            return false;
+        }
+        int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        if (sock < 0) {
+            freeaddrinfo(res);
+            return false;
+        }
+        struct timeval tv = {};
+        tv.tv_sec = 6;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        bool ok = false;
+        if (connect(sock, res->ai_addr, res->ai_addrlen) == 0) {
+            char req[256];
+            int n = snprintf(req, sizeof(req),
+                             "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: xiaozhi\r\nConnection: close\r\n\r\n",
+                             path, host);
+            if (send(sock, req, n, 0) > 0) {
+                char* raw = (char*)malloc(4096);
+                if (raw != nullptr) {
+                    int total = 0;
+                    while (total < 4000) {
+                        int r = recv(sock, raw + total, 4000 - total, 0);
+                        if (r <= 0) break;
+                        total += r;
+                    }
+                    raw[total] = '\0';
+                    char* body = strstr(raw, "\r\n\r\n");
+                    body = (body != nullptr) ? body + 4 : raw;
+                    char* b = strchr(body, '{');
+                    char* e = strrchr(body, '}');
+                    if (b != nullptr && e != nullptr && e > b) {
+                        int len = (int)(e - b) + 1;
+                        if (len > out_len - 1) len = out_len - 1;
+                        memcpy(out, b, len);
+                        out[len] = '\0';
+                        ok = true;
+                    }
+                    free(raw);
+                }
+            }
+        }
+        close(sock);
+        freeaddrinfo(res);
+        return ok;
+    }
+
+    void FetchWeather() {
+        char* json = (char*)malloc(1536);
+        if (json == nullptr) return;
+        if (!HttpGetJson(WEATHER_HOST, WEATHER_PATH, json, 1536)) {
+            ESP_LOGW(TAG, "weather fetch failed");
+            free(json);
+            return;
+        }
+        cJSON* root = cJSON_Parse(json);
+        if (root != nullptr) {
+            cJSON* cur = cJSON_GetObjectItem(root, "current");
+            cJSON* day = cJSON_GetObjectItem(root, "daily");
+            if (cur != nullptr) {
+                cJSON* t = cJSON_GetObjectItem(cur, "temperature_2m");
+                cJSON* h = cJSON_GetObjectItem(cur, "relative_humidity_2m");
+                cJSON* c = cJSON_GetObjectItem(cur, "weather_code");
+                if (cJSON_IsNumber(t)) w_temp_ = (int)(t->valuedouble + 0.5);
+                if (cJSON_IsNumber(h)) w_hum_ = (int)(h->valuedouble + 0.5);
+                if (cJSON_IsNumber(c)) w_code_ = c->valueint;
+            }
+            if (day != nullptr) {
+                cJSON* mx = cJSON_GetObjectItem(day, "temperature_2m_max");
+                cJSON* mn = cJSON_GetObjectItem(day, "temperature_2m_min");
+                if (cJSON_IsArray(mx) && cJSON_GetArraySize(mx) > 0) {
+                    w_max_ = (int)(cJSON_GetArrayItem(mx, 0)->valuedouble + 0.5);
+                }
+                if (cJSON_IsArray(mn) && cJSON_GetArraySize(mn) > 0) {
+                    w_min_ = (int)(cJSON_GetArrayItem(mn, 0)->valuedouble + 0.5);
+                }
+            }
+            cJSON_Delete(root);
+            ESP_LOGI(TAG, "weather %dC %s hum%d H%d L%d", w_temp_, CodeText(w_code_), w_hum_, w_max_, w_min_);
+        }
+        free(json);
+    }
+
+    // ==================== 页面调度 ====================
+    void UiTick() {
+        int m = mode_;
+        auto state = Application::GetInstance().GetDeviceState();
+        bool ui_ready = (display_ != nullptr) && display_->IsSetupUICalled();
+
+        lv_obj_t* want = orig_scr_;
+        if (ui_ready && orig_scr_ != nullptr) {
+            if (m == MODE_RADIO) {
+                SetPageText("RADIO WIP");
+                want = page_scr_;
+            } else if (m == MODE_SPECTRUM) {
+                SetPageText("SPECTRUM WIP");
+                want = page_scr_;
+            } else if (state == kDeviceStateIdle) {
+                idle_ms_ += 500;
+                if (idle_ms_ >= HOME_IDLE_MS) want = home_scr_;
+            } else {
+                idle_ms_ = 0;
+            }
+        }
+
+        if (want != nullptr && want != cur_scr_) {
+            if (lvgl_port_lock(0)) {
+                lv_screen_load(want);
+                lvgl_port_unlock();
+                cur_scr_ = want;
+            }
+        }
+
+        if (cur_scr_ == home_scr_) RefreshHome();
+
+        int64_t now_us = esp_timer_get_time();
+        int64_t gap = (w_code_ >= 0) ? WEATHER_OK_US : WEATHER_RETRY_US;
+        if (now_us - w_last_us_ > gap) {
+            w_last_us_ = now_us;
+            FetchWeather();
+            if (cur_scr_ == home_scr_) RefreshHome();
+        }
+    }
+
+    static void UiTask(void* arg) {
+        auto* self = static_cast<JmS3DiyBoard*>(arg);
+        while (true) {
+            self->UiTick();
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+    }
+
+    // ==================== 显示初始化 ====================
     void InitializeDisplaySpi() {
         spi_bus_config_t buscfg = {};
         buscfg.sclk_io_num = DISPLAY_SPI_SCLK_PIN;
@@ -129,14 +388,12 @@ private:
         esp_lcd_panel_invert_color(panel_, false);
         esp_lcd_panel_disp_on_off(panel_, true);
 
-        // 垂直对齐：D3 只做整体平移，16 行能消除上下裁切
         uint8_t com_offset = 16;
         esp_lcd_panel_io_tx_param(panel_io_, 0xD3, &com_offset, 1);
 
         display_ = new OledDisplay(panel_io_, panel_,
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-        // 方向：0xA0 + 0xC0，必须在 OledDisplay 之后
         esp_lcd_panel_mirror(panel_, true, true);
         ESP_LOGI(TAG, "SH1106 SPI ready");
     }
@@ -155,8 +412,12 @@ private:
 public:
     JmS3DiyBoard() : boot_button_(BOOT_BUTTON_GPIO) {
         InitializeDisplaySpi();
+        setenv("TZ", "CST-8", 1);
+        tzset();
+        InitUi();
         InitializeModeSwitch();
-        xTaskCreate(ModePollTask, "mode_poll", 3584, this, 3, nullptr);
+        xTaskCreate(ModePollTask, "mode_poll", 3072, this, 3, nullptr);
+        xTaskCreate(UiTask, "home_ui", 8192, this, 2, nullptr);
         InitializeButtons();
     }
 
@@ -174,5 +435,3 @@ public:
 };
 
 DECLARE_BOARD(JmS3DiyBoard);
-// build: mode machine skeleton
-
