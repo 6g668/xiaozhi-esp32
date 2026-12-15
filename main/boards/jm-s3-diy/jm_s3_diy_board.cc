@@ -1,3 +1,4 @@
+// build: mode machine skeleton
 #include "wifi_board.h"
 #include "codecs/no_audio_codec.h"
 #include "display/oled_display.h"
@@ -173,3 +174,5 @@ public:
 };
 
 DECLARE_BOARD(JmS3DiyBoard);
+// build: mode machine skeleton
+
