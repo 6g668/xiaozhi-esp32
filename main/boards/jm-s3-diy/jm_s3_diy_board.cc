@@ -61,17 +61,16 @@ private:
         }
         esp_lcd_panel_invert_color(panel_, false);
         esp_lcd_panel_disp_on_off(panel_, true);
-                // SH1106 垂直对齐补偿：start_line 控制显存哪一行显示在屏幕最顶行
-        uint8_t start_line = 0;
-        esp_lcd_panel_io_tx_param(panel_io_, 0x40 | (start_line & 0x3F), NULL, 0);
-        // com_offset 让整幅画面上下平移（0~63）
+
+        // 垂直对齐：D3 只做整体平移，16 行是实测能消除上下裁切的值
         uint8_t com_offset = 16;
         esp_lcd_panel_io_tx_param(panel_io_, 0xD3, &com_offset, 1);
-
 
         display_ = new OledDisplay(panel_io_, panel_,
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        // 方向：0xA0 + 0xC0 把画面翻回来，必须在 OledDisplay 之后
+        esp_lcd_panel_mirror(panel_, true, true);
         ESP_LOGI(TAG, "SH1106 SPI ready");
     }
 
