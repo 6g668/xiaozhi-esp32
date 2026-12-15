@@ -6,6 +6,9 @@
 #include "config.h"
 #include <esp_log.h>
 #include <driver/spi_master.h>
+#include <driver/gpio.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
@@ -13,12 +16,50 @@
 
 #define TAG "JmS3Diy"
 
+// 模式开关：公共端接 GND，两个侧脚各接一个 GPIO，内部上拉
+// 1/1 = 小智（都不接）  0/1 = 网络收音机（21 接地）  1/0 = 频谱仪（47 接地）
+#define MODE_SW_A  GPIO_NUM_21
+#define MODE_SW_B  GPIO_NUM_47
+
 class JmS3DiyBoard : public WifiBoard {
 private:
     Button boot_button_;
     Display* display_ = nullptr;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
+    int last_mode_ = -1;
+
+    void InitializeModeSwitch() {
+        gpio_config_t io_conf = {};
+        io_conf.pin_bit_mask = (1ULL << MODE_SW_A) | (1ULL << MODE_SW_B);
+        io_conf.mode = GPIO_MODE_INPUT;
+        io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+        io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        io_conf.intr_type = GPIO_INTR_DISABLE;
+        ESP_ERROR_CHECK(gpio_config(&io_conf));
+    }
+
+    int ReadMode() {
+        int a = gpio_get_level(MODE_SW_A);
+        int b = gpio_get_level(MODE_SW_B);
+        if (a == 1 && b == 1) return 1;   // 小智对话（默认）
+        if (a == 0 && b == 1) return 2;   // 网络收音机
+        if (a == 1 && b == 0) return 3;   // 频谱仪
+        return (last_mode_ > 0) ? last_mode_ : 1;  // 0/0 非法，保持上一档
+    }
+
+    static void ModePollTask(void* arg) {
+        auto* self = static_cast<JmS3DiyBoard*>(arg);
+        while (true) {
+            int m = self->ReadMode();
+            if (m != self->last_mode_) {
+                self->last_mode_ = m;
+                const char* name = (m == 1) ? "xiaozhi" : ((m == 2) ? "radio" : "spectrum");
+                ESP_LOGI(TAG, "mode switch -> %d (%s)", m, name);
+            }
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+    }
 
     void InitializeDisplaySpi() {
         spi_bus_config_t buscfg = {};
@@ -62,14 +103,14 @@ private:
         esp_lcd_panel_invert_color(panel_, false);
         esp_lcd_panel_disp_on_off(panel_, true);
 
-        // 垂直对齐：D3 只做整体平移，16 行是实测能消除上下裁切的值
+        // 垂直对齐：D3 只做整体平移，16 行能消除上下裁切
         uint8_t com_offset = 16;
         esp_lcd_panel_io_tx_param(panel_io_, 0xD3, &com_offset, 1);
 
         display_ = new OledDisplay(panel_io_, panel_,
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-        // 方向：0xA0 + 0xC0 把画面翻回来，必须在 OledDisplay 之后
+        // 方向：0xA0 + 0xC0，必须在 OledDisplay 之后
         esp_lcd_panel_mirror(panel_, true, true);
         ESP_LOGI(TAG, "SH1106 SPI ready");
     }
@@ -88,6 +129,8 @@ private:
 public:
     JmS3DiyBoard() : boot_button_(BOOT_BUTTON_GPIO) {
         InitializeDisplaySpi();
+        InitializeModeSwitch();
+        xTaskCreate(ModePollTask, "mode_poll", 3072, this, 3, nullptr);
         InitializeButtons();
     }
 
