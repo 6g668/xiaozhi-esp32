@@ -209,7 +209,7 @@ private:
         }
 
         spec_peak_lbl_ = MakeLabel(spec_scr_, 0, "P 0");
-        lv_obj_set_pos(spec_peak_lbl_, 100, 0);
+        lv_obj_set_pos(spec_peak_lbl_, 96, 20);
 
         radio_scr_ = MakeScreen();
         radio_lbl_ = MakeLabel(radio_scr_, 0, "RADIO");
@@ -363,7 +363,18 @@ private:
     // 只动 codec 的输入/输出，不碰 AudioService 内部状态机
     // （上一版动 EnableVoiceProcessing 把小智的 TTS 输出搞坏了）。
     void ApplyModeAudio(int m) {
-        auto& as = Application::GetInstance().GetAudioService();
+        auto& app = Application::GetInstance();
+        auto& as = app.GetAudioService();
+        // 切出小智时如果它正在通话/监听，先强行打断回 idle，
+        // 否则 AFE 会一直抓着麦克风，频谱拿不到样本、收音机还会被插嘴。
+        if (m != MODE_XIAOZHI) {
+            auto st = app.GetDeviceState();
+            if (st != kDeviceStateIdle && st != kDeviceStateStarting && st != kDeviceStateWifiConfiguring) {
+                ESP_LOGW(TAG, "abort xiaozhi state %d before mode %d", (int)st, m);
+                app.AbortSpeaking(kAbortReasonNone);
+                app.SetDeviceState(kDeviceStateIdle);
+            }
+        }
         if (m == MODE_RADIO) {
             // 只关唤醒词：喇叭里的声音不会被它自己听见，也就不会插嘴。
             as.EnableWakeWordDetection(false);
@@ -461,8 +472,12 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
+            // 去直流：INMP441 有固定偏置，不去掉的话左边几根柱子会被常数能量顶住不动
+            float mean = 0.0f;
+            for (int i = 0; i < 512; i++) mean += (float)buf[i];
+            mean /= 512.0f;
             for (int i = 0; i < 512; i++) {
-                spec_re_[i] = (float)buf[i] * spec_win_[i];
+                spec_re_[i] = ((float)buf[i] - mean) * spec_win_[i];
                 spec_im_[i] = 0.0f;
             }
             Fft(spec_re_, spec_im_, 512);
