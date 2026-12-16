@@ -756,7 +756,8 @@ private:
                     if (cp > 0 && line[cp - 1] == '\r') line[cp - 1] = '\0';
                     int l2 = (int)strlen(line);
                     if (l2 > 3 && strcmp(line + l2 - 3, ".ts") == 0) {
-                        snprintf(names[n], sizeof(names[n]), "%s", line);
+                        strncpy(names[n], line, sizeof(names[n]) - 1);
+                        names[n][sizeof(names[n]) - 1] = '\0';
                         n++;
                     }
                 }
@@ -772,7 +773,8 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(1200));
                 continue;
             }
-            snprintf(last, sizeof(last), "%s", pick);
+            strncpy(last, pick, sizeof(last) - 1);
+            last[sizeof(last) - 1] = '\0';
             char seg_url[600];
             BuildSegUrl(seg_url, sizeof(seg_url), RADIO_URL, pick);
             int slen = 0;
