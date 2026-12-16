@@ -16,6 +16,7 @@
 #include <freertos/task.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
+#include <esp_heap_caps.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_sh1106.h>
 #include <cJSON.h>
@@ -352,6 +353,52 @@ private:
         }
     }
 
+    // ==================== 几何自检（诊断用，正式版会删掉） ====================
+    // 本工程单色缓冲：bit=0 点亮、bit=1 熄灭，页内 bit0..bit7 对应同一列的 8 行
+    static void DrawSelfTest(esp_lcd_panel_handle_t panel) {
+        const int W = 128;
+        const int H = 64;
+        uint8_t* buf = (uint8_t*)heap_caps_malloc(W * (H / 8), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (buf == nullptr) {
+            ESP_LOGE(TAG, "selftest oom");
+            return;
+        }
+        memset(buf, 0xFF, W * (H / 8));
+
+        auto px = [&](int x, int y) {
+            if (x < 0 || x >= W || y < 0 || y >= H) return;
+            buf[(y >> 3) * W + x] &= (uint8_t)~(1 << (y & 7));
+        };
+
+        // 1) 整屏 1 像素外框
+        for (int x = 0; x < W; x++) { px(x, 0); px(x, H - 1); }
+        for (int y = 0; y < H; y++) { px(0, y); px(W - 1, y); }
+
+        // 2) 左上角 16x8 实心块（用来判断左上角是否被吃掉）
+        for (int y = 1; y <= 8; y++) {
+            for (int x = 1; x <= 16; x++) px(x, y);
+        }
+
+        // 3) 右下角 8x32 实心竖条（判断右下角是否被吃掉）
+        for (int y = 32; y <= H - 2; y++) {
+            for (int x = W - 9; x <= W - 2; x++) px(x, y);
+        }
+
+        // 4) 水平中线 y=32 与竖直中线 x=64
+        for (int x = 0; x < W; x++) px(x, 32);
+        for (int y = 0; y < H; y++) px(64, y);
+
+        // 5) 每条页边界（y=0/8/16/.../56）在左侧画刻度，第 p 页刻度长 6+p，便于数页
+        for (int p = 0; p < 8; p++) {
+            int y = p * 8;
+            for (int x = 1; x <= 6 + p; x++) px(x + 20, y);
+        }
+
+        esp_lcd_panel_draw_bitmap(panel, 0, 0, W, H, buf);
+        free(buf);
+        ESP_LOGI(TAG, "selftest pattern drawn");
+    }
+
     // ==================== 显示初始化 ====================
     void InitializeDisplaySpi() {
         spi_bus_config_t buscfg = {};
@@ -395,28 +442,20 @@ private:
         esp_lcd_panel_invert_color(panel_, false);
         esp_lcd_panel_disp_on_off(panel_, true);
 
-        // 这块玻璃不需要 0xD3 偏移：偏移会把画面整体上移、并把顶部若干行回卷到最底行。
-        // 之前的 16 是为掩盖“局部刷新被驱动拒画”而误加的补偿，该问题已由整屏渲染解决。
-        uint8_t com_offset = 0;
-        esp_lcd_panel_io_tx_param(panel_io_, 0xD3, &com_offset, 1);
+        // 方向：0xA0 + 0xC0（撤销驱动默认的 0xA1 + 0xC8）
+        // 与 config.h 里的 DISPLAY_MIRROR_X/Y = true 等价，这里写死一份，保证自检图与 UI 同向
+        esp_lcd_panel_mirror(panel_, true, true);
+
+        // 诊断版：上电先直接用面板接口画一张几何自检图（完全不经过 LVGL），保持 10 秒
+        // 用于拍照核对“到底哪几行 / 哪几列没有被正确显示”
+        DrawSelfTest(panel_);
+        vTaskDelay(pdMS_TO_TICKS(10000));
 
         display_ = new OledDisplay(panel_io_, panel_,
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-        // 方向：0xA0 + 0xC0（撤销驱动默认的 0xA1 + 0xC8），必须写在 OledDisplay 之后
-        esp_lcd_panel_mirror(panel_, true, true);
-
-        // 关键：LVGL 切换为整屏渲染，保证每次刷屏区域都是 0,0-127,63（8 行对齐），
-        // 否则 SH1106 驱动会直接拒画非 8 倍数区域，出现黑带 / 缺行 / 错页 / 回卷
-        if (lvgl_port_lock(0)) {
-            lv_display_t* disp = lv_display_get_default();
-            if (disp != nullptr) {
-                lv_display_set_render_mode(disp, LV_DISPLAY_RENDER_MODE_FULL);
-                ESP_LOGI(TAG, "lvgl render mode = FULL");
-            }
-            lvgl_port_unlock();
-        }
-        ESP_LOGI(TAG, "SH1106 SPI ready");
+        ESP_LOGI(TAG, "SH1106 SPI ready %dx%d mirror=%d,%d",
+                 DISPLAY_WIDTH, DISPLAY_HEIGHT, (int)DISPLAY_MIRROR_X, (int)DISPLAY_MIRROR_Y);
     }
 
     void InitializeButtons() {
@@ -454,3 +493,4 @@ public:
 };
 
 DECLARE_BOARD(JmS3DiyBoard);
+//（注：内容由AI生成）
