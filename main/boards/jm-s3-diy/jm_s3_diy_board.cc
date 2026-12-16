@@ -700,9 +700,11 @@ private:
                     cfg.bits_per_sample = ESP_AUDIO_BIT16;
                     cfg.complexity = 2;
                     cfg.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
-                    if (esp_ae_rate_cvt_open(&cfg, (esp_ae_rate_cvt_handle_t*)&resampler_) != ESP_AUDIO_ERR_OK) {
+                    esp_ae_rate_cvt_handle_t rh = nullptr;
+                    esp_ae_rate_cvt_open(&cfg, &rh);
+                    resampler_ = (void*)rh;
+                    if (resampler_ == nullptr) {
                         ESP_LOGE(TAG, "resampler open failed");
-                        resampler_ = nullptr;
                         continue;
                     }
                     res_in_rate_ = (uint32_t)rate;
