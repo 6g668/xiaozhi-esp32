@@ -14,6 +14,7 @@
 #include <driver/gpio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/queue.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_heap_caps.h>
@@ -28,6 +29,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <vector>
+#include <cmath>
+#include "audio_codec.h"
+#include "esp_ae_rate_cvt.h"
+#include "esp_audio_dec.h"
+#include "esp_aac_dec.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 
@@ -42,6 +53,11 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 
 #define WEATHER_HOST "api.open-meteo.com"
 #define WEATHER_PATH "/v1/forecast?latitude=22.58&longitude=113.08&current=temperature_2m,relative_humidity_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=Asia%2FShanghai&forecast_days=1"
+
+// 网络收音机：默认中国之声（CNR-1，HLS/TS/AAC）。想换台只改这一行。
+// 其它可用：http://ngcdn002.cnr.cn/live/jjzs/index.m3u8 （经济之声）
+//           http://ngcdn003.cnr.cn/live/yyzs/index.m3u8 （音乐之声）
+#define RADIO_URL "http://ngcdn001.cnr.cn/live/zgzs/index.m3u8"
 
 #define HOME_IDLE_MS      8000
 #define WEATHER_OK_US     (600LL * 1000 * 1000)
@@ -65,6 +81,28 @@ private:
     lv_obj_t* lbl_l3_ = nullptr;
     lv_obj_t* page_label_ = nullptr;
     lv_obj_t* cur_scr_ = nullptr;
+
+    AudioCodec* codec_ = nullptr;
+
+    // 频谱仪
+    lv_obj_t* spec_scr_ = nullptr;
+    lv_obj_t* spec_bar_[32] = {};
+    float spec_re_[512] = {};
+    float spec_im_[512] = {};
+    float spec_win_[512] = {};
+    float spec_peak_[32] = {};
+
+    // 网络收音机
+    lv_obj_t* radio_scr_ = nullptr;
+    lv_obj_t* radio_lbl_ = nullptr;
+    lv_obj_t* radio_sub_ = nullptr;
+    volatile bool radio_run_ = false;
+    void* radio_q_ = nullptr;
+    void* aac_dec_ = nullptr;
+    void* resampler_ = nullptr;
+    uint32_t res_in_rate_ = 0;
+
+    struct Seg { uint8_t* data; int len; };
 
     int idle_ms_ = 0;
     int w_temp_ = 0, w_hum_ = 0, w_code_ = -1, w_max_ = 0, w_min_ = 0;
@@ -144,23 +182,27 @@ private:
         lbl_l2_ = MakeLabel(home_scr_, 20, "--C NET WAIT");
         lbl_l3_ = MakeLabel(home_scr_, 40, "JIANGMEN");
 
-        page_scr_ = MakeScreen();
-        page_label_ = MakeLabel(page_scr_, 24, "WAIT");
+        spec_scr_ = MakeScreen();
+        for (int b = 0; b < 32; b++) {
+            lv_obj_t* o = lv_obj_create(spec_scr_);
+            lv_obj_set_style_radius(o, 0, 0);
+            lv_obj_set_style_border_width(o, 0, 0);
+            lv_obj_set_style_pad_all(o, 0, 0);
+            lv_obj_set_style_bg_color(o, lv_color_white(), 0);
+            lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+            lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_pos(o, (int16_t)(b * 4), 56);
+            lv_obj_set_size(o, 3, 8);
+            spec_bar_[b] = o;
+        }
+
+        radio_scr_ = MakeScreen();
+        radio_lbl_ = MakeLabel(radio_scr_, 0, "RADIO");
+        radio_sub_ = MakeLabel(radio_scr_, 26, "TUNING...");
 
         cur_scr_ = orig_scr_;
         lvgl_port_unlock();
         ESP_LOGI(TAG, "home ui ready");
-    }
-
-    void SetPageText(const char* t) {
-        static const char* cur = "";
-        if (strcmp(cur, t) == 0) return;
-        cur = t;
-        if (lvgl_port_lock(0)) {
-            lv_label_set_text(page_label_, t);
-            lv_obj_invalidate(page_scr_);
-            lvgl_port_unlock();
-        }
     }
 
     static const char* CodeText(int c) {
@@ -302,6 +344,502 @@ private:
         free(json);
     }
 
+    // ==================== 频谱仪 ====================
+    void InitSpectrumWindow() {
+        for (int i = 0; i < 512; i++) {
+            spec_win_[i] = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * (float)i / 511.0f);
+        }
+    }
+
+    // 512 点基 2 FFT（原地）
+    static void Fft(float* re, float* im, int n) {
+        for (int i = 1, j = 0; i < n; i++) {
+            int bit = n >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) {
+                float t = re[i]; re[i] = re[j]; re[j] = t;
+                t = im[i]; im[i] = im[j]; im[j] = t;
+            }
+        }
+        for (int len = 2; len <= n; len <<= 1) {
+            double ang = -2.0 * M_PI / (double)len;
+            double wr = cos(ang), wi = sin(ang);
+            for (int i = 0; i < n; i += len) {
+                double cr = 1.0, ci = 0.0;
+                for (int k = 0; k < len / 2; k++) {
+                    int a = i + k, b = a + len / 2;
+                    float vr = (float)(re[b] * cr - im[b] * ci);
+                    float vi = (float)(re[b] * ci + im[b] * cr);
+                    float ur = re[a], ui = im[a];
+                    re[a] = ur + vr; im[a] = ui + vi;
+                    re[b] = ur - vr; im[b] = ui - vi;
+                    double ncr = cr * wr - ci * wi;
+                    ci = cr * wi + ci * wr;
+                    cr = ncr;
+                }
+            }
+        }
+    }
+
+    void DrawSpectrum(const float* h) {
+        if (spec_scr_ == nullptr || !lvgl_port_lock(100)) return;
+        for (int b = 0; b < 32; b++) {
+            int hh = (int)(h[b] + 0.5f);
+            if (hh > 56) hh = 56;
+            if (hh < 1) hh = 1;
+            lv_obj_set_size(spec_bar_[b], 3, (int16_t)hh);
+            lv_obj_set_pos(spec_bar_[b], (int16_t)(b * 4), (int16_t)(64 - hh));
+        }
+        lvgl_port_unlock();
+    }
+
+    static void SpecTaskEntry(void* arg) {
+        static_cast<JmS3DiyBoard*>(arg)->SpecLoop();
+    }
+
+    void SpecLoop() {
+        std::vector<int16_t> buf(512);
+        bool input_on = false;
+        float bars[32] = {};
+        while (true) {
+            if (mode_ != MODE_SPECTRUM) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                continue;
+            }
+            if (codec_ == nullptr) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
+            if (!input_on) { codec_->EnableInput(true); input_on = true; }
+
+            if (!codec_->InputData(buf)) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            for (int i = 0; i < 512; i++) {
+                spec_re_[i] = (float)buf[i] * spec_win_[i];
+                spec_im_[i] = 0.0f;
+            }
+            Fft(spec_re_, spec_im_, 512);
+            for (int b = 0; b < 32; b++) {
+                int k0 = (int)powf(256.0f, (float)b / 32.0f);
+                int k1 = (int)powf(256.0f, (float)(b + 1) / 32.0f);
+                if (k0 < 1) k0 = 1;
+                if (k1 <= k0) k1 = k0 + 1;
+                if (k1 > 255) k1 = 255;
+                float m = 0.0f;
+                for (int k = k0; k <= k1; k++) {
+                    float v = spec_re_[k] * spec_re_[k] + spec_im_[k] * spec_im_[k];
+                    if (v > m) m = v;
+                }
+                float mag = sqrtf(m) / 128.0f / 32768.0f;   // 归一化到 0~1
+                float db = 20.0f * log10f(mag + 1e-4f);
+                float h = (db + 55.0f);                     // -55dB..0dB → 0..55
+                if (h < 0.0f) h = 0.0f;
+                if (h > 56.0f) h = 56.0f;
+                spec_peak_[b] = (h > spec_peak_[b]) ? h : spec_peak_[b] * 0.80f;
+                bars[b] = spec_peak_[b];
+            }
+            DrawSpectrum(bars);
+            vTaskDelay(pdMS_TO_TICKS(30));
+        }
+    }
+
+    // ==================== 网络收音机 ====================
+    static bool ParseUrl(const char* url, char* host, size_t hn, int* port, char* path, size_t pn) {
+        if (strncmp(url, "http://", 7) != 0) return false;
+        const char* p = url + 7;
+        const char* slash = strchr(p, '/');
+        if (slash == nullptr) return false;
+        size_t hl = (size_t)(slash - p);
+        if (hl + 1 >= hn) return false;
+        memcpy(host, p, hl);
+        host[hl] = '\0';
+        *port = 80;
+        char* colon = strchr(host, ':');
+        if (colon != nullptr) {
+            *port = atoi(colon + 1);
+            *colon = '\0';
+        }
+        strncpy(path, slash, pn - 1);
+        path[pn - 1] = '\0';
+        return true;
+    }
+
+    // 一次性抓取 URL 正文（返回需要 free 的缓冲区，长度写 out_len）
+    static uint8_t* HttpGet(const char* url, int* out_len, int cap, int timeout_s) {
+        *out_len = 0;
+        char host[128];
+        char path[512];
+        int port = 80;
+        if (!ParseUrl(url, host, sizeof(host), &port, path, sizeof(path))) {
+            ESP_LOGW(TAG, "url not supported: %s", url);
+            return nullptr;
+        }
+        struct addrinfo hints = {};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = nullptr;
+        char port_str[8];
+        snprintf(port_str, sizeof(port_str), "%d", port);
+        if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == nullptr) {
+            ESP_LOGW(TAG, "radio dns fail %s", host);
+            return nullptr;
+        }
+        int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        if (sock < 0) {
+            freeaddrinfo(res);
+            return nullptr;
+        }
+        struct timeval tv = {};
+        tv.tv_sec = timeout_s;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        uint8_t* buf = (uint8_t*)heap_caps_malloc(cap + 2048, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf == nullptr) buf = (uint8_t*)malloc(cap + 2048);
+        if (buf == nullptr) {
+            close(sock);
+            freeaddrinfo(res);
+            return nullptr;
+        }
+        int total = 0;
+        if (connect(sock, res->ai_addr, res->ai_addrlen) == 0) {
+            char req[700];
+            int n = snprintf(req, sizeof(req),
+                             "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: xiaozhi-radio\r\n"
+                             "Accept: */*\r\nConnection: close\r\n\r\n",
+                             path, host);
+            if (send(sock, req, n, 0) > 0) {
+                while (total < cap + 2000) {
+                    int r = recv(sock, buf + total, cap + 2000 - total, 0);
+                    if (r <= 0) break;
+                    total += r;
+                }
+            }
+        }
+        close(sock);
+        freeaddrinfo(res);
+
+        int hs = -1;
+        for (int i = 0; i + 3 < total; i++) {
+            if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+                hs = i + 4;
+                break;
+            }
+        }
+        if (hs < 0 || total <= hs) {
+            free(buf);
+            return nullptr;
+        }
+        int body = total - hs;
+        memmove(buf, buf + hs, body);
+        *out_len = body;
+        return buf;
+    }
+
+    static void BuildSegUrl(char* out, size_t on, const char* base, const char* name) {
+        const char* slash = strrchr(base, '/');
+        size_t keep = (slash != nullptr) ? (size_t)(slash - base + 1) : 0;
+        if (keep >= on) keep = on - 1;
+        memcpy(out, base, keep);
+        out[keep] = '\0';
+        strncat(out, name, on - keep - 1);
+    }
+
+    // 从 PAT/PMT 里找 AAC 音频 PID（只处理单包节，够用）
+    static int FindAudioPid(const uint8_t* d, int len) {
+        int pmt_pid = -1;
+        for (int i = 0; i + 188 <= len; i += 188) {
+            if (d[i] != 0x47) continue;
+            int pid = ((d[i + 1] & 0x1f) << 8) | d[i + 2];
+            if (pid != 0) continue;
+            int afc = (d[i + 3] >> 4) & 3;
+            int off = i + 4;
+            if (afc & 2) off = i + 5 + d[i + 4];
+            if (!(afc & 1)) continue;
+            if (!((d[i + 1] >> 6) & 1)) continue;
+            const uint8_t* sec = d + off + 1 + d[off];
+            int sl = ((sec[1] & 0x0f) << 8) | sec[2];
+            if (sl < 12) continue;
+            for (int k = 8; k + 3 < 3 + sl - 4; k += 4) {
+                int prog = (sec[k] << 8) | sec[k + 1];
+                if (prog == 0) continue;
+                pmt_pid = ((sec[k + 2] & 0x1f) << 8) | sec[k + 3];
+                break;
+            }
+            break;
+        }
+        if (pmt_pid < 0) return -1;
+        for (int i = 0; i + 188 <= len; i += 188) {
+            if (d[i] != 0x47) continue;
+            int pid = ((d[i + 1] & 0x1f) << 8) | d[i + 2];
+            if (pid != pmt_pid) continue;
+            int afc = (d[i + 3] >> 4) & 3;
+            int off = i + 4;
+            if (afc & 2) off = i + 5 + d[i + 4];
+            if (!(afc & 1)) continue;
+            if (!((d[i + 1] >> 6) & 1)) continue;
+            const uint8_t* sec = d + off + 1 + d[off];
+            int sl = ((sec[1] & 0x0f) << 8) | sec[2];
+            if (sl < 16) continue;
+            int pil = ((sec[10] & 0x0f) << 8) | sec[11];
+            int end = 3 + sl - 4;
+            for (int k = 12 + pil; k + 4 < end; k += 5) {
+                int st = sec[k];
+                int ep = ((sec[k + 1] & 0x1f) << 8) | sec[k + 2];
+                if (st == 0x0f || st == 0x11 || st == 0x03) return ep;
+            }
+        }
+        return -1;
+    }
+
+    // TS → 裸 ADTS/AAC 码流
+    static void TsToAdts(const uint8_t* d, int len, int pid, std::vector<uint8_t>& out) {
+        out.clear();
+        out.reserve((size_t)len);
+        for (int i = 0; i + 188 <= len; i += 188) {
+            if (d[i] != 0x47) continue;
+            int p = ((d[i + 1] & 0x1f) << 8) | d[i + 2];
+            if (p != pid) continue;
+            int afc = (d[i + 3] >> 4) & 3;
+            int off = i + 4;
+            if (afc & 2) off = i + 5 + d[i + 4];
+            if (!(afc & 1)) continue;
+            if (off >= i + 188) continue;
+            const uint8_t* pl = d + off;
+            int plen = i + 188 - off;
+            int pusi = (d[i + 1] >> 6) & 1;
+            if (pusi) {
+                if (plen < 9) continue;
+                if (pl[0] != 0 || pl[1] != 0 || pl[2] != 1) continue;
+                int hl = 9 + (((pl[8] << 8) | pl[9]));
+                if (hl >= plen) continue;
+                pl += hl;
+                plen -= hl;
+            }
+            out.insert(out.end(), pl, pl + plen);
+        }
+    }
+
+    void RadioLabel(const char* sub) {
+        if (radio_sub_ == nullptr || !lvgl_port_lock(100)) return;
+        lv_label_set_text(radio_sub_, sub);
+        lv_obj_invalidate(radio_scr_);
+        lvgl_port_unlock();
+    }
+
+    void PlaySegment(Seg* s) {
+        int pid = FindAudioPid(s->data, s->len);
+        if (pid < 0) {
+            ESP_LOGW(TAG, "radio: no audio pid");
+            return;
+        }
+        std::vector<uint8_t> adts;
+        TsToAdts(s->data, s->len, pid, adts);
+        int pos = 0;
+        int frames = 0;
+        std::vector<int16_t> pcm(4096);
+        std::vector<int16_t> mono;
+        const int out_rate = (codec_ != nullptr) ? codec_->output_sample_rate() : 24000;
+        while (pos + 7 < (int)adts.size()) {
+            if (adts[pos] != 0xFF || (adts[pos + 1] & 0xF6) != 0xF0) { pos++; continue; }
+            int fl = ((adts[pos + 3] & 0x03) << 11) | (adts[pos + 4] << 3) | (adts[pos + 5] >> 5);
+            int sfi = (adts[pos + 2] >> 2) & 0x0f;
+            if (fl < 7 || fl > 8191 || sfi >= 13 || pos + fl > (int)adts.size()) { pos++; continue; }
+
+            esp_audio_dec_in_raw_t raw = {};
+            raw.buffer = &adts[pos];
+            raw.len = (uint32_t)fl;
+            raw.consumed = 0;
+            raw.frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE;
+            esp_audio_dec_out_frame_t out = {};
+            out.buffer = (uint8_t*)pcm.data();
+            out.len = (uint32_t)(pcm.size() * sizeof(int16_t));
+            out.needed_size = 0;
+            out.decoded_size = 0;
+            esp_audio_dec_info_t info = {};
+            if (aac_dec_ == nullptr) {
+                if (esp_aac_dec_open(nullptr, 0, &aac_dec_) != ESP_AUDIO_ERR_OK) {
+                    ESP_LOGE(TAG, "aac open failed");
+                    return;
+                }
+            }
+            auto ret = esp_aac_dec_decode(aac_dec_, &raw, &out, &info);
+            if (ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH && out.needed_size > 0) {
+                pcm.resize(out.needed_size / sizeof(int16_t) + 16);
+                pos += (raw.consumed > 0) ? (int)raw.consumed : fl;
+                continue;
+            }
+            pos += (raw.consumed > 0) ? (int)raw.consumed : fl;
+            if (ret != ESP_AUDIO_ERR_OK || out.decoded_size == 0) continue;
+
+            int ch = info.channel > 0 ? info.channel : 1;
+            int rate = info.sample_rate > 0 ? info.sample_rate : 48000;
+            int n = (int)(out.decoded_size / sizeof(int16_t));
+            int nframe = n / ch;
+            mono.resize(nframe);
+            if (ch == 1) {
+                memcpy(mono.data(), pcm.data(), (size_t)nframe * sizeof(int16_t));
+            } else {
+                for (int i = 0; i < nframe; i++) {
+                    int acc = 0;
+                    for (int c = 0; c < ch; c++) acc += pcm[i * ch + c];
+                    mono[i] = (int16_t)(acc / ch);
+                }
+            }
+
+            if (rate != (uint32_t)out_rate) {
+                if (resampler_ == nullptr || res_in_rate_ != (uint32_t)rate) {
+                    if (resampler_ != nullptr) {
+                        esp_ae_rate_cvt_close((esp_ae_rate_cvt_handle_t)resampler_);
+                        resampler_ = nullptr;
+                    }
+                    esp_ae_rate_cvt_cfg_t cfg = {};
+                    cfg.src_rate = (uint32_t)rate;
+                    cfg.dest_rate = (uint32_t)out_rate;
+                    cfg.channel = 1;
+                    cfg.bits_per_sample = ESP_AUDIO_BIT16;
+                    cfg.complexity = 2;
+                    cfg.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
+                    if (esp_ae_rate_cvt_open(&cfg, (esp_ae_rate_cvt_handle_t*)&resampler_) != ESP_AUDIO_ERR_OK) {
+                        ESP_LOGE(TAG, "resampler open failed");
+                        resampler_ = nullptr;
+                        continue;
+                    }
+                    res_in_rate_ = (uint32_t)rate;
+                }
+                uint32_t need = 0;
+                esp_ae_rate_cvt_get_max_out_sample_num((esp_ae_rate_cvt_handle_t)resampler_, mono.size(), &need);
+                if (need == 0) need = mono.size() / 2 + 64;
+                std::vector<int16_t> rs(need);
+                uint32_t actual = need;
+                esp_ae_rate_cvt_process((esp_ae_rate_cvt_handle_t)resampler_,
+                                        (esp_ae_sample_t)mono.data(), mono.size(),
+                                        (esp_ae_sample_t)rs.data(), &actual);
+                rs.resize(actual);
+                if (!rs.empty()) codec_->OutputData(rs);
+            } else {
+                codec_->OutputData(mono);
+            }
+            frames++;
+        }
+        ESP_LOGI(TAG, "radio: seg %d bytes pid=%d frames=%d", s->len, pid, frames);
+    }
+
+    static void RadioProducerEntry(void* arg) {
+        static_cast<JmS3DiyBoard*>(arg)->RadioProducerLoop();
+    }
+
+    void RadioProducerLoop() {
+        char last[80] = "";
+        while (radio_run_) {
+            int plen = 0;
+            uint8_t* pl = HttpGet(RADIO_URL, &plen, 16384, 6);
+            if (pl == nullptr) {
+                RadioLabel("NO NET");
+                vTaskDelay(pdMS_TO_TICKS(2000));
+                continue;
+            }
+            char names[10][80];
+            int n = 0;
+            int i = 0;
+            while (i < plen && n < 10) {
+                int j = i;
+                while (j < plen && pl[j] != '\n') j++;
+                int len = j - i;
+                if (len > 3 && pl[i] != '#') {
+                    char line[96];
+                    int cp = len < 95 ? len : 95;
+                    memcpy(line, pl + i, cp);
+                    line[cp] = '\0';
+                    if (cp > 0 && line[cp - 1] == '\r') line[cp - 1] = '\0';
+                    int l2 = (int)strlen(line);
+                    if (l2 > 3 && strcmp(line + l2 - 3, ".ts") == 0) {
+                        snprintf(names[n], sizeof(names[n]), "%s", line);
+                        n++;
+                    }
+                }
+                i = j + 1;
+            }
+            free(pl);
+            if (n == 0) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                continue;
+            }
+            const char* pick = (n >= 2) ? names[n - 2] : names[n - 1];
+            if (strcmp(pick, last) == 0) {
+                vTaskDelay(pdMS_TO_TICKS(1200));
+                continue;
+            }
+            snprintf(last, sizeof(last), "%s", pick);
+            char seg_url[600];
+            BuildSegUrl(seg_url, sizeof(seg_url), RADIO_URL, pick);
+            int slen = 0;
+            uint8_t* data = HttpGet(seg_url, &slen, 700 * 1024, 12);
+            if (data == nullptr || slen < 1000) {
+                if (data != nullptr) free(data);
+                RadioLabel("NO SEG");
+                vTaskDelay(pdMS_TO_TICKS(800));
+                continue;
+            }
+            Seg* s = (Seg*)malloc(sizeof(Seg));
+            if (s == nullptr) { free(data); continue; }
+            s->data = data;
+            s->len = slen;
+            if (xQueueSend((QueueHandle_t)radio_q_, &s, pdMS_TO_TICKS(25000)) != pdTRUE) {
+                free(data);
+                free(s);
+            }
+        }
+        vTaskDelete(nullptr);
+    }
+
+    static void RadioTaskEntry(void* arg) {
+        static_cast<JmS3DiyBoard*>(arg)->RadioLoop();
+    }
+
+    void RadioLoop() {
+        bool inited = false;
+        while (true) {
+            if (mode_ != MODE_RADIO) {
+                if (inited) {
+                    radio_run_ = false;
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    Seg* drop = nullptr;
+                    while (xQueueReceive((QueueHandle_t)radio_q_, &drop, 0) == pdTRUE) {
+                        if (drop != nullptr) { free(drop->data); free(drop); }
+                    }
+                    if (aac_dec_ != nullptr) { esp_aac_dec_close(aac_dec_); aac_dec_ = nullptr; }
+                    if (resampler_ != nullptr) {
+                        esp_ae_rate_cvt_close((esp_ae_rate_cvt_handle_t)resampler_);
+                        resampler_ = nullptr;
+                    }
+                    res_in_rate_ = 0;
+                    inited = false;
+                    ESP_LOGI(TAG, "radio stopped");
+                }
+                vTaskDelay(pdMS_TO_TICKS(300));
+                continue;
+            }
+            if (!inited) {
+                if (codec_ == nullptr) { vTaskDelay(pdMS_TO_TICKS(300)); continue; }
+                codec_->EnableOutput(true);
+                if (radio_q_ == nullptr) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }
+                radio_run_ = true;
+                RadioLabel("TUNING...");
+                xTaskCreate(RadioProducerEntry, "radio_fetch", 8192, this, 4, nullptr);
+                inited = true;
+                ESP_LOGI(TAG, "radio started");
+            }
+            Seg* s = nullptr;
+            if (xQueueReceive((QueueHandle_t)radio_q_, &s, pdMS_TO_TICKS(500)) != pdTRUE) continue;
+            if (s == nullptr) continue;
+            RadioLabel("PLAYING");
+            PlaySegment(s);
+            free(s->data);
+            free(s);
+        }
+    }
+
     // ==================== 页面调度 ====================
     void UiTick() {
         int m = mode_;
@@ -311,11 +849,9 @@ private:
         lv_obj_t* want = orig_scr_;
         if (ui_ready && orig_scr_ != nullptr) {
             if (m == MODE_RADIO) {
-                SetPageText("RADIO WIP");
-                want = page_scr_;
+                want = radio_scr_;
             } else if (m == MODE_SPECTRUM) {
-                SetPageText("SPECTRUM WIP");
-                want = page_scr_;
+                want = spec_scr_;
             } else if (state == kDeviceStateIdle) {
                 idle_ms_ += 500;
                 if (idle_ms_ >= HOME_IDLE_MS) want = home_scr_;
@@ -396,12 +932,6 @@ private:
         esp_lcd_panel_invert_color(panel_, false);
         esp_lcd_panel_disp_on_off(panel_, true);
 
-        // 诊断：把显示起始行下移 1 行（0x41）。
-        // 如果那条不亮的行跟着移动 → 是行映射偏移，可以靠参数修好；
-        // 如果它仍旧停在倒数第 2 行不动 → 是那一行 COM 物理断路（玻璃坏），固件无解。
-        esp_lcd_panel_io_tx_param(panel_io_, 0x41, nullptr, 0);
-        ESP_LOGI(TAG, "start line = 1 (shift down 1 row)");
-
         display_ = new OledDisplay(panel_io_, panel_,
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
@@ -422,11 +952,16 @@ private:
 
 public:
     JmS3DiyBoard() : boot_button_(BOOT_BUTTON_GPIO) {
+        codec_ = GetAudioCodec();
         InitializeDisplaySpi();
         InitUi();
         InitializeModeSwitch();
         xTaskCreate(ModePollTask, "mode_poll", 3072, this, 3, nullptr);
         xTaskCreate(UiTask, "home_ui", 8192, this, 2, nullptr);
+        radio_q_ = xQueueCreate(2, sizeof(Seg*));
+        InitSpectrumWindow();
+        xTaskCreate(SpecTaskEntry, "spectrum", 8192, this, 4, nullptr);
+        xTaskCreate(RadioTaskEntry, "radio", 8192, this, 4, nullptr);
         InitializeButtons();
     }
 
