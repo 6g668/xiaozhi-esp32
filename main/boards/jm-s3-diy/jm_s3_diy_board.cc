@@ -395,16 +395,19 @@ private:
         esp_lcd_panel_invert_color(panel_, false);
         esp_lcd_panel_disp_on_off(panel_, true);
 
-        uint8_t com_offset = 16;
+        // 这块玻璃不需要 0xD3 偏移：偏移会把画面整体上移、并把顶部若干行回卷到最底行。
+        // 之前的 16 是为掩盖“局部刷新被驱动拒画”而误加的补偿，该问题已由整屏渲染解决。
+        uint8_t com_offset = 0;
         esp_lcd_panel_io_tx_param(panel_io_, 0xD3, &com_offset, 1);
 
         display_ = new OledDisplay(panel_io_, panel_,
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        // 方向：0xA0 + 0xC0（撤销驱动默认的 0xA1 + 0xC8），必须写在 OledDisplay 之后
         esp_lcd_panel_mirror(panel_, true, true);
 
-        // 关键：LVGL 切成整屏渲染，保证每次刷屏区域都是 128x64（8 行对齐）
-        // SH1106 驱动对非 8 倍数行会直接拒画，局部刷新会导致画面错页/回卷
+        // 关键：LVGL 切换为整屏渲染，保证每次刷屏区域都是 0,0-127,63（8 行对齐），
+        // 否则 SH1106 驱动会直接拒画非 8 倍数区域，出现黑带 / 缺行 / 错页 / 回卷
         if (lvgl_port_lock(0)) {
             lv_display_t* disp = lv_display_get_default();
             if (disp != nullptr) {
