@@ -83,6 +83,7 @@ private:
     lv_obj_t* cur_scr_ = nullptr;
 
     AudioCodec* codec_ = nullptr;
+    int audio_mode_ = MODE_XIAOZHI;
 
     // 频谱仪
     lv_obj_t* spec_scr_ = nullptr;
@@ -344,6 +345,17 @@ private:
         free(json);
     }
 
+    // ==================== 小智麦克风管线开关 ====================
+    // 非小智模式下把小智的唤醒词/人声处理关掉：
+    // 1) 收音机外放的声音不会被它自己听见、不会插嘴；
+    // 2) 麦克风数据只给我们用，频谱才跳得动。
+    void SetXiaozhiAudioActive(bool on) {
+        auto& as = Application::GetInstance().GetAudioService();
+        as.EnableWakeWordDetection(on);
+        as.EnableVoiceProcessing(on);
+        ESP_LOGI(TAG, "xiaozhi audio pipeline -> %s", on ? "on" : "off");
+    }
+
     // ==================== 频谱仪 ====================
     void InitSpectrumWindow() {
         for (int i = 0; i < 512; i++) {
@@ -402,6 +414,8 @@ private:
         std::vector<int16_t> buf(512);
         bool input_on = false;
         float bars[32] = {};
+        int fail_cnt = 0;
+        int log_cnt = 0;
         while (true) {
             if (mode_ != MODE_SPECTRUM) {
                 vTaskDelay(pdMS_TO_TICKS(200));
@@ -409,8 +423,10 @@ private:
             }
             if (codec_ == nullptr) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
             if (!input_on) { codec_->EnableInput(true); input_on = true; }
+            codec_->EnableInput(true);
 
             if (!codec_->InputData(buf)) {
+                if (fail_cnt++ % 50 == 0) ESP_LOGW(TAG, "spectrum: mic read empty");
                 vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
@@ -439,6 +455,16 @@ private:
                 bars[b] = spec_peak_[b];
             }
             DrawSpectrum(bars);
+            if (++log_cnt >= 30) {
+                log_cnt = 0;
+                int peak = 0;
+                for (int i = 0; i < 512; i++) {
+                    int v = buf[i] < 0 ? -buf[i] : buf[i];
+                    if (v > peak) peak = v;
+                }
+                ESP_LOGI(TAG, "spectrum: peak=%d bar0=%d bar8=%d bar16=%d bar24=%d",
+                         peak, (int)bars[0], (int)bars[8], (int)bars[16], (int)bars[24]);
+            }
             vTaskDelay(pdMS_TO_TICKS(30));
         }
     }
@@ -852,6 +878,10 @@ private:
     // ==================== 页面调度 ====================
     void UiTick() {
         int m = mode_;
+        if (m != audio_mode_) {
+            audio_mode_ = m;
+            SetXiaozhiAudioActive(m == MODE_XIAOZHI);
+        }
         auto state = Application::GetInstance().GetDeviceState();
         bool ui_ready = (display_ != nullptr) && display_->IsSetupUICalled();
 
