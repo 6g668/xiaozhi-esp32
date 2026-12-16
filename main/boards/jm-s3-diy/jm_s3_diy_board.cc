@@ -92,6 +92,7 @@ private:
     float spec_im_[512] = {};
     float spec_win_[512] = {};
     float spec_peak_[32] = {};
+    float gain_top_ = -45.0f;
 
     // 网络收音机
     lv_obj_t* radio_scr_ = nullptr;
@@ -345,15 +346,24 @@ private:
         free(json);
     }
 
-    // ==================== 小智麦克风管线开关 ====================
-    // 非小智模式下把小智的唤醒词/人声处理关掉：
-    // 1) 收音机外放的声音不会被它自己听见、不会插嘴；
-    // 2) 麦克风数据只给我们用，频谱才跳得动。
-    void SetXiaozhiAudioActive(bool on) {
+    // ==================== 模式音频开关 ====================
+    // 只动 codec 的输入/输出，不碰 AudioService 内部状态机
+    // （上一版动 EnableVoiceProcessing 把小智的 TTS 输出搞坏了）。
+    void ApplyModeAudio(int m) {
         auto& as = Application::GetInstance().GetAudioService();
-        as.EnableWakeWordDetection(on);
-        as.EnableVoiceProcessing(on);
-        ESP_LOGI(TAG, "xiaozhi audio pipeline -> %s", on ? "on" : "off");
+        if (m == MODE_RADIO) {
+            // 只关唤醒词：喇叭里的声音不会被它自己听见，也就不会插嘴。
+            // 不去动 EnableVoiceProcessing，避免把小智的输出链路搞坏。
+            as.EnableWakeWordDetection(false);
+            if (codec_ != nullptr) codec_->EnableOutput(true);
+        } else {
+            as.EnableWakeWordDetection(true);
+            if (codec_ != nullptr) {
+                codec_->EnableInput(true);
+                codec_->EnableOutput(true);
+            }
+        }
+        ESP_LOGI(TAG, "mode %d audio ready", m);
     }
 
     // ==================== 频谱仪 ====================
@@ -414,6 +424,7 @@ private:
         std::vector<int16_t> buf(512);
         bool input_on = false;
         float bars[32] = {};
+        float dbs[32] = {};
         int fail_cnt = 0;
         int log_cnt = 0;
         while (true) {
@@ -423,7 +434,7 @@ private:
             }
             if (codec_ == nullptr) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
             if (!input_on) { codec_->EnableInput(true); input_on = true; }
-            codec_->EnableInput(true);
+            if (!codec_->input_enabled()) codec_->EnableInput(true);
 
             if (!codec_->InputData(buf)) {
                 if (fail_cnt++ % 50 == 0) ESP_LOGW(TAG, "spectrum: mic read empty");
@@ -447,11 +458,21 @@ private:
                     if (v > m) m = v;
                 }
                 float mag = sqrtf(m) / 128.0f / 32768.0f;   // 归一化到 0~1
-                float db = 20.0f * log10f(mag + 1e-4f);
-                float h = (db + 55.0f);                     // -55dB..0dB → 0..55
+                dbs[b] = 20.0f * log10f(mag + 1e-6f);
+            }
+            // 自动增益：跟踪本帧最大分贝，往上立刻跟、往下慢慢落
+            float mmax = -120.0f;
+            for (int b = 0; b < 32; b++) if (dbs[b] > mmax) mmax = dbs[b];
+            if (mmax > gain_top_) gain_top_ = mmax;
+            else gain_top_ -= 0.25f;
+            if (gain_top_ < -75.0f) gain_top_ = -75.0f;
+            float top = gain_top_ - 2.0f;
+            float bot = top - 32.0f;
+            for (int b = 0; b < 32; b++) {
+                float h = (dbs[b] - bot) / (top - bot) * 54.0f;
                 if (h < 0.0f) h = 0.0f;
                 if (h > 56.0f) h = 56.0f;
-                spec_peak_[b] = (h > spec_peak_[b]) ? h : spec_peak_[b] * 0.80f;
+                spec_peak_[b] = (h > spec_peak_[b]) ? h : spec_peak_[b] * 0.78f;
                 bars[b] = spec_peak_[b];
             }
             DrawSpectrum(bars);
@@ -462,8 +483,8 @@ private:
                     int v = buf[i] < 0 ? -buf[i] : buf[i];
                     if (v > peak) peak = v;
                 }
-                ESP_LOGI(TAG, "spectrum: peak=%d bar0=%d bar8=%d bar16=%d bar24=%d",
-                         peak, (int)bars[0], (int)bars[8], (int)bars[16], (int)bars[24]);
+                ESP_LOGI(TAG, "spectrum: peak=%d top=%.0f bar0=%d bar8=%d bar16=%d bar24=%d",
+                         peak, gain_top_, (int)bars[0], (int)bars[8], (int)bars[16], (int)bars[24]);
             }
             vTaskDelay(pdMS_TO_TICKS(30));
         }
@@ -713,6 +734,10 @@ private:
                 }
             }
 
+            if (!codec_->output_enabled()) {
+                codec_->EnableOutput(true);
+                ESP_LOGW(TAG, "radio: output was off, reopened");
+            }
             if (rate != (uint32_t)out_rate) {
                 if (resampler_ == nullptr || res_in_rate_ != (uint32_t)rate) {
                     if (resampler_ != nullptr) {
@@ -880,7 +905,7 @@ private:
         int m = mode_;
         if (m != audio_mode_) {
             audio_mode_ = m;
-            SetXiaozhiAudioActive(m == MODE_XIAOZHI);
+            ApplyModeAudio(m);
         }
         auto state = Application::GetInstance().GetDeviceState();
         bool ui_ready = (display_ != nullptr) && display_->IsSetupUICalled();
