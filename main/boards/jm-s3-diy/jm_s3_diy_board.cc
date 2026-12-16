@@ -468,7 +468,7 @@ private:
     static uint8_t* HttpGet(const char* url, int* out_len, int cap, int timeout_s) {
         *out_len = 0;
         char host[128];
-        char path[512];
+        char path[256];
         int port = 80;
         if (!ParseUrl(url, host, sizeof(host), &port, path, sizeof(path))) {
             ESP_LOGW(TAG, "url not supported: %s", url);
@@ -478,7 +478,7 @@ private:
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
         struct addrinfo* res = nullptr;
-        char port_str[8];
+        char port_str[12];
         snprintf(port_str, sizeof(port_str), "%d", port);
         if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == nullptr) {
             ESP_LOGW(TAG, "radio dns fail %s", host);
@@ -503,7 +503,7 @@ private:
         }
         int total = 0;
         if (connect(sock, res->ai_addr, res->ai_addrlen) == 0) {
-            char req[700];
+            char req[560];
             int n = snprintf(req, sizeof(req),
                              "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: xiaozhi-radio\r\n"
                              "Accept: */*\r\nConnection: close\r\n\r\n",
@@ -741,7 +741,9 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
             }
-            char names[10][96];
+            typedef char NameBuf[96];
+            NameBuf* names = (NameBuf*)malloc(10 * sizeof(NameBuf));
+            if (names == nullptr) { free(pl); vTaskDelay(pdMS_TO_TICKS(500)); continue; }
             int n = 0;
             int i = 0;
             while (i < plen && n < 10) {
@@ -765,18 +767,21 @@ private:
             }
             free(pl);
             if (n == 0) {
+                free(names);
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 continue;
             }
             const char* pick = (n >= 2) ? names[n - 2] : names[n - 1];
             if (strcmp(pick, last) == 0) {
+                free(names);
                 vTaskDelay(pdMS_TO_TICKS(1200));
                 continue;
             }
             strncpy(last, pick, sizeof(last) - 1);
             last[sizeof(last) - 1] = '\0';
-            char seg_url[600];
+            char seg_url[160];
             BuildSegUrl(seg_url, sizeof(seg_url), RADIO_URL, pick);
+            free(names);
             int slen = 0;
             uint8_t* data = HttpGet(seg_url, &slen, 700 * 1024, 12);
             if (data == nullptr || slen < 1000) {
