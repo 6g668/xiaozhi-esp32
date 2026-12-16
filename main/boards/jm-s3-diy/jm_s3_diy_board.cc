@@ -732,7 +732,7 @@ private:
     }
 
     void RadioProducerLoop() {
-        char last[80] = "";
+        char last[96] = "";
         while (radio_run_) {
             int plen = 0;
             uint8_t* pl = HttpGet(RADIO_URL, &plen, 16384, 6);
@@ -741,7 +741,7 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 continue;
             }
-            char names[10][80];
+            char names[10][96];
             int n = 0;
             int i = 0;
             while (i < plen && n < 10) {
