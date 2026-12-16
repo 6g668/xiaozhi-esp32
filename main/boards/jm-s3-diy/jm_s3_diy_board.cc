@@ -354,41 +354,38 @@ private:
     }
 
     // ==================== 面板自检（不经过 LVGL，定稿时删掉本函数与调用） ====================
-    // 实测结论：列方向完全正确（8 条竖纹均匀无偏移），但竖直方向中间有一段行是空的。
-    // 这是 COM 引脚扫描方式(0xDA)与复用比(0xA8)和面板不匹配的典型表现。
-    // 这一段把 6 组参数依次刷同一张"满高竖条"，哪一组能让 8 条竖条上下贯通、不断裂，就是正确参数。
+    // A 段：整屏白 / 整屏黑 交替 2 轮（每段 8 秒）——回答"这块玻璃能不能全点亮"
+    // B 段：逐页点亮（每次只点亮一个 8 行的页，3 秒一页）——回答"页地址有没有错乱"
     void RunPanelSelfTest() {
         uint8_t* buf = (uint8_t*)heap_caps_malloc(128 * 8, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (buf == nullptr) {
             ESP_LOGE(TAG, "selftest oom");
             return;
         }
-
-        // 满高竖条：8 列亮 / 8 列暗，覆盖全部 64 行，任何行缺失都会让竖条断裂
-        memset(buf, 0xFF, 1024);
-        for (int pg = 0; pg < 8; pg++) {
-            for (int x = 0; x < 128; x++) {
-                if ((x / 8) % 2 == 0) buf[pg * 128 + x] = 0x00;
-            }
-        }
-
-        struct { uint8_t da; uint8_t a8; } cand[] = {
-            {0x12, 0x3F}, {0x02, 0x3F}, {0x00, 0x3F}, {0x22, 0x3F}, {0x10, 0x3F}, {0x12, 0x1F},
-        };
-        int idx = 1;
-        for (auto& c : cand) {
-            esp_lcd_panel_io_tx_param(panel_io_, 0xDA, &c.da, 1);   // COM 引脚硬件配置
-            esp_lcd_panel_io_tx_param(panel_io_, 0xA8, &c.a8, 1);   // 复用比
+        auto push = [&](const char* name, int hold_ms) {
             esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
-            ESP_LOGI(TAG, "selftest C%d DA=%02x A8=%02x", idx, c.da, c.a8);
-            vTaskDelay(pdMS_TO_TICKS(6000));
-            idx++;
+            ESP_LOGI(TAG, "selftest %s", name);
+            vTaskDelay(pdMS_TO_TICKS(hold_ms));
+        };
+
+        // A 段：整屏白 / 整屏黑
+        for (int i = 1; i <= 2; i++) {
+            memset(buf, 0x00, 1024);
+            char n1[32]; snprintf(n1, sizeof(n1), "A%d full-WHITE", i);
+            push(n1, 8000);
+            memset(buf, 0xFF, 1024);
+            char n2[32]; snprintf(n2, sizeof(n2), "A%d full-BLACK", i);
+            push(n2, 8000);
         }
 
-        // 收尾：恢复驱动默认参数并清屏
-        uint8_t da = 0x12, a8 = 0x3F;
-        esp_lcd_panel_io_tx_param(panel_io_, 0xDA, &da, 1);
-        esp_lcd_panel_io_tx_param(panel_io_, 0xA8, &a8, 1);
+        // B 段：逐页点亮，一次只亮一个 8 行页
+        for (int pg = 0; pg < 8; pg++) {
+            memset(buf, 0xFF, 1024);
+            memset(buf + pg * 128, 0x00, 128);
+            char n[32]; snprintf(n, sizeof(n), "B page %d", pg);
+            push(n, 3000);
+        }
+
         memset(buf, 0xFF, 1024);
         esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
         free(buf);
