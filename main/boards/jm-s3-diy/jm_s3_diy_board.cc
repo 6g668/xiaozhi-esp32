@@ -354,8 +354,9 @@ private:
     }
 
     // ==================== 面板自检（不经过 LVGL，定稿时删掉本函数与调用） ====================
-    // 这一版只做一件事：把"行/列映射"变成能用眼睛数出来的条纹，
-    // 每种图案都打日志，跑完约 30 秒自动进正常界面。
+    // 实测结论：列方向完全正确（8 条竖纹均匀无偏移），但竖直方向中间有一段行是空的。
+    // 这是 COM 引脚扫描方式(0xDA)与复用比(0xA8)和面板不匹配的典型表现。
+    // 这一段把 6 组参数依次刷同一张"满高竖条"，哪一组能让 8 条竖条上下贯通、不断裂，就是正确参数。
     void RunPanelSelfTest() {
         uint8_t* buf = (uint8_t*)heap_caps_malloc(128 * 8, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (buf == nullptr) {
@@ -363,58 +364,31 @@ private:
             return;
         }
 
-        // 0 = 点亮（驱动约定的反极性），所以先把整帧填 0xFF = 全灭，再逐位清 0
-        auto set_row = [&](int y, bool lit) {
-            uint8_t mask = (uint8_t)(1 << (y & 7));
-            uint8_t* row = buf + (y >> 3) * 128;
-            for (int x = 0; x < 128; x++) {
-                if (lit) row[x] &= (uint8_t)~mask; else row[x] |= mask;
-            }
-        };
-        auto push = [&](const char* name, int hold_ms) {
-            esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
-            ESP_LOGI(TAG, "selftest %s", name);
-            vTaskDelay(pdMS_TO_TICKS(hold_ms));
-        };
-
-        // F0 / F1：整屏同色，确认整帧写入是否生效（应该整块亮、整块灭）
-        memset(buf, 0xFF, 1024);
-        push("F0 all-FF", 4000);
-        memset(buf, 0x00, 1024);
-        push("F1 all-00", 4000);
-
-        // F2：8 条横纹（每条 4 行亮 / 4 行暗）。正常屏应数到 8 条
-        memset(buf, 0xFF, 1024);
-        for (int y = 0; y < 64; y++) {
-            if ((y / 4) % 2 == 0) set_row(y, true);
-        }
-        push("F2 hbands4 (expect 8)", 6000);
-
-        // F3：16 条横纹（每条 2 行亮 / 2 行暗）。正常屏应数到 16 条
-        memset(buf, 0xFF, 1024);
-        for (int y = 0; y < 64; y++) {
-            if ((y / 2) % 2 == 0) set_row(y, true);
-        }
-        push("F3 hbands2 (expect 16)", 6000);
-
-        // F4：8 条竖纹（每条 8 列亮 / 8 列暗）。正常屏应数到 8 条
+        // 满高竖条：8 列亮 / 8 列暗，覆盖全部 64 行，任何行缺失都会让竖条断裂
         memset(buf, 0xFF, 1024);
         for (int pg = 0; pg < 8; pg++) {
             for (int x = 0; x < 128; x++) {
                 if ((x / 8) % 2 == 0) buf[pg * 128 + x] = 0x00;
             }
         }
-        push("F4 vbands8 (expect 8)", 6000);
 
-        // F5 / F6：最上一行 / 最下一行单独点亮，看边界行能不能点亮
-        memset(buf, 0xFF, 1024);
-        set_row(0, true);
-        push("F5 row0", 4000);
-        memset(buf, 0xFF, 1024);
-        set_row(63, true);
-        push("F6 row63", 4000);
+        struct { uint8_t da; uint8_t a8; } cand[] = {
+            {0x12, 0x3F}, {0x02, 0x3F}, {0x00, 0x3F}, {0x22, 0x3F}, {0x10, 0x3F}, {0x12, 0x1F},
+        };
+        int idx = 1;
+        for (auto& c : cand) {
+            esp_lcd_panel_io_tx_param(panel_io_, 0xDA, &c.da, 1);   // COM 引脚硬件配置
+            esp_lcd_panel_io_tx_param(panel_io_, 0xA8, &c.a8, 1);   // 复用比
+            esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
+            ESP_LOGI(TAG, "selftest C%d DA=%02x A8=%02x", idx, c.da, c.a8);
+            vTaskDelay(pdMS_TO_TICKS(6000));
+            idx++;
+        }
 
-        // 收尾清屏
+        // 收尾：恢复驱动默认参数并清屏
+        uint8_t da = 0x12, a8 = 0x3F;
+        esp_lcd_panel_io_tx_param(panel_io_, 0xDA, &da, 1);
+        esp_lcd_panel_io_tx_param(panel_io_, 0xA8, &a8, 1);
         memset(buf, 0xFF, 1024);
         esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
         free(buf);
