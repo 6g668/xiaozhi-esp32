@@ -57,7 +57,14 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 // 网络收音机：默认中国之声（CNR-1，HLS/TS/AAC）。想换台只改这一行。
 // 其它可用：http://ngcdn002.cnr.cn/live/jjzs/index.m3u8 （经济之声）
 //           http://ngcdn003.cnr.cn/live/yyzs/index.m3u8 （音乐之声）
-#define RADIO_URL "http://ngcdn001.cnr.cn/live/zgzs/index.m3u8"
+#define RADIO_URL RADIO_URLS[0]
+
+static const char* RADIO_URLS[3] = {
+    "http://ngcdn001.cnr.cn/live/zgzs/index.m3u8",   // 中国之声
+    "http://ngcdn002.cnr.cn/live/jjzs/index.m3u8",   // 经济之声
+    "http://ngcdn003.cnr.cn/live/yyzs/index.m3u8",   // 音乐之声
+};
+static const char* RADIO_NAMES[3] = {"CNR1 ZGZS", "CNR2 JJZS", "CNR3 YYZS"};
 
 #define HOME_IDLE_MS      8000
 #define WEATHER_OK_US     (600LL * 1000 * 1000)
@@ -99,6 +106,9 @@ private:
     lv_obj_t* radio_lbl_ = nullptr;
     lv_obj_t* radio_sub_ = nullptr;
     volatile bool radio_run_ = false;
+    volatile int radio_idx_ = 0;
+    volatile bool radio_retune_ = false;
+    lv_obj_t* spec_peak_lbl_ = nullptr;
     void* radio_q_ = nullptr;
     void* aac_dec_ = nullptr;
     void* resampler_ = nullptr;
@@ -197,6 +207,9 @@ private:
             lv_obj_set_size(o, 3, 8);
             spec_bar_[b] = o;
         }
+
+        spec_peak_lbl_ = MakeLabel(spec_scr_, 0, "P 0");
+        lv_obj_set_pos(spec_peak_lbl_, 100, 0);
 
         radio_scr_ = MakeScreen();
         radio_lbl_ = MakeLabel(radio_scr_, 0, "RADIO");
@@ -353,9 +366,16 @@ private:
         auto& as = Application::GetInstance().GetAudioService();
         if (m == MODE_RADIO) {
             // 只关唤醒词：喇叭里的声音不会被它自己听见，也就不会插嘴。
-            // 不去动 EnableVoiceProcessing，避免把小智的输出链路搞坏。
             as.EnableWakeWordDetection(false);
             if (codec_ != nullptr) codec_->EnableOutput(true);
+        } else if (m == MODE_SPECTRUM) {
+            // 频谱必须独占麦克风：AFE 一旦还在读，我们这边就一直超时拿到 0。
+            as.EnableWakeWordDetection(false);
+            as.EnableVoiceProcessing(false);
+            if (codec_ != nullptr) {
+                codec_->EnableInput(true);
+                codec_->EnableOutput(true);
+            }
         } else {
             as.EnableWakeWordDetection(true);
             if (codec_ != nullptr) {
@@ -485,6 +505,12 @@ private:
                 }
                 ESP_LOGI(TAG, "spectrum: peak=%d top=%.0f bar0=%d bar8=%d bar16=%d bar24=%d",
                          peak, gain_top_, (int)bars[0], (int)bars[8], (int)bars[16], (int)bars[24]);
+                if (spec_peak_lbl_ != nullptr && lvgl_port_lock(50)) {
+                    char txt[24];
+                    snprintf(txt, sizeof(txt), "P %d", peak);
+                    lv_label_set_text(spec_peak_lbl_, txt);
+                    lvgl_port_unlock();
+                }
             }
             vTaskDelay(pdMS_TO_TICKS(30));
         }
@@ -785,19 +811,22 @@ private:
     void RadioProducerLoop() {
         char last[96] = "";
         while (radio_run_) {
+            if (radio_retune_) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }   // 换台时让位
             int plen = 0;
-            uint8_t* pl = HttpGet(RADIO_URL, &plen, 16384, 6);
+            uint8_t* pl = HttpGet(RADIO_URLS[radio_idx_], &plen, 16384, 6);
             if (pl == nullptr) {
-                RadioLabel("NO NET");
-                vTaskDelay(pdMS_TO_TICKS(2000));
+                if (radio_q_ != nullptr && uxQueueSpacesAvailable((QueueHandle_t)radio_q_) > 0) {
+                    // 只在前台没有缓冲时才提示，避免刷屏
+                }
+                vTaskDelay(pdMS_TO_TICKS(1000));
                 continue;
             }
             typedef char NameBuf[96];
-            NameBuf* names = (NameBuf*)malloc(10 * sizeof(NameBuf));
-            if (names == nullptr) { free(pl); vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+            NameBuf* names = (NameBuf*)malloc(12 * sizeof(NameBuf));
+            if (names == nullptr) { free(pl); vTaskDelay(pdMS_TO_TICKS(300)); continue; }
             int n = 0;
             int i = 0;
-            while (i < plen && n < 10) {
+            while (i < plen && n < 12) {
                 int j = i;
                 while (j < plen && pl[j] != '\n') j++;
                 int len = j - i;
@@ -817,38 +846,44 @@ private:
                 i = j + 1;
             }
             free(pl);
-            if (n == 0) {
-                free(names);
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                continue;
+            if (n == 0) { free(names); vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+
+            // 找到上次已入队的位置，之后的全是新分段，一次预取多段填满队列
+            int start = 0;
+            if (last[0] != '\0') {
+                for (int k = 0; k < n; k++) {
+                    if (strcmp(names[k], last) == 0) { start = k + 1; break; }
+                }
             }
-            const char* pick = (n >= 2) ? names[n - 2] : names[n - 1];
-            if (strcmp(pick, last) == 0) {
-                free(names);
-                vTaskDelay(pdMS_TO_TICKS(1200));
-                continue;
+            bool got_any = false;
+            for (int k = start; k < n; k++) {
+                if (radio_q_ == nullptr) break;
+                if (uxQueueSpacesAvailable((QueueHandle_t)radio_q_) < 2) break;   // 留余量给播放侧
+                char seg_url[160];
+                BuildSegUrl(seg_url, sizeof(seg_url), RADIO_URLS[radio_idx_], names[k]);
+                int slen = 0;
+                uint8_t* data = HttpGet(seg_url, &slen, 700 * 1024, 12);
+                if (data == nullptr || slen < 1000) {
+                    if (data != nullptr) free(data);
+                    break;
+                }
+                Seg* s2 = (Seg*)malloc(sizeof(Seg));
+                if (s2 == nullptr) { free(data); break; }
+                s2->data = data;
+                s2->len = slen;
+                if (xQueueSend((QueueHandle_t)radio_q_, &s2, pdMS_TO_TICKS(2000)) != pdTRUE) {
+                    free(data);
+                    free(s2);
+                    break;
+                }
+                strncpy(last, names[k], sizeof(last) - 1);
+                last[sizeof(last) - 1] = '\0';
+                got_any = true;
+                ESP_LOGI(TAG, "radio: queued %s (%d bytes, free=%d)", names[k], slen,
+                         (int)uxQueueSpacesAvailable((QueueHandle_t)radio_q_));
             }
-            strncpy(last, pick, sizeof(last) - 1);
-            last[sizeof(last) - 1] = '\0';
-            char seg_url[160];
-            BuildSegUrl(seg_url, sizeof(seg_url), RADIO_URL, pick);
             free(names);
-            int slen = 0;
-            uint8_t* data = HttpGet(seg_url, &slen, 700 * 1024, 12);
-            if (data == nullptr || slen < 1000) {
-                if (data != nullptr) free(data);
-                RadioLabel("NO SEG");
-                vTaskDelay(pdMS_TO_TICKS(800));
-                continue;
-            }
-            Seg* s = (Seg*)malloc(sizeof(Seg));
-            if (s == nullptr) { free(data); continue; }
-            s->data = data;
-            s->len = slen;
-            if (xQueueSend((QueueHandle_t)radio_q_, &s, pdMS_TO_TICKS(25000)) != pdTRUE) {
-                free(data);
-                free(s);
-            }
+            vTaskDelay(pdMS_TO_TICKS(got_any ? 120 : 250));
         }
         vTaskDelete(nullptr);
     }
@@ -880,6 +915,23 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(300));
                 continue;
             }
+            if (inited && radio_retune_) {
+                radio_retune_ = false;
+                radio_run_ = false;
+                vTaskDelay(pdMS_TO_TICKS(400));
+                Seg* drop = nullptr;
+                while (xQueueReceive((QueueHandle_t)radio_q_, &drop, 0) == pdTRUE) {
+                    if (drop != nullptr) { free(drop->data); free(drop); }
+                }
+                if (aac_dec_ != nullptr) { esp_aac_dec_close(aac_dec_); aac_dec_ = nullptr; }
+                if (resampler_ != nullptr) {
+                    esp_ae_rate_cvt_close((esp_ae_rate_cvt_handle_t)resampler_);
+                    resampler_ = nullptr;
+                }
+                res_in_rate_ = 0;
+                inited = false;
+                ESP_LOGI(TAG, "retune -> %s", RADIO_NAMES[radio_idx_]);
+            }
             if (!inited) {
                 if (codec_ == nullptr) { vTaskDelay(pdMS_TO_TICKS(300)); continue; }
                 codec_->EnableOutput(true);
@@ -888,7 +940,8 @@ private:
                 RadioLabel("TUNING...");
                 xTaskCreate(RadioProducerEntry, "radio_fetch", 8192, this, 4, nullptr);
                 inited = true;
-                ESP_LOGI(TAG, "radio started");
+                ESP_LOGI(TAG, "radio started: %s", RADIO_NAMES[radio_idx_]);
+                RadioLabel(RADIO_NAMES[radio_idx_]);
             }
             Seg* s = nullptr;
             if (xQueueReceive((QueueHandle_t)radio_q_, &s, pdMS_TO_TICKS(500)) != pdTRUE) continue;
@@ -1010,6 +1063,12 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
+            if (mode_ == MODE_RADIO) {          // 收音机模式：BOOT 键 = 换台
+                radio_idx_ = (radio_idx_ + 1) % 3;
+                radio_retune_ = true;
+                ESP_LOGI(TAG, "next station -> %s", RADIO_NAMES[radio_idx_]);
+                return;
+            }
             app.ToggleChatState();
         });
     }
@@ -1022,7 +1081,7 @@ public:
         InitializeModeSwitch();
         xTaskCreate(ModePollTask, "mode_poll", 3072, this, 3, nullptr);
         xTaskCreate(UiTask, "home_ui", 8192, this, 2, nullptr);
-        radio_q_ = xQueueCreate(2, sizeof(Seg*));
+        radio_q_ = xQueueCreate(4, sizeof(Seg*));
         InitSpectrumWindow();
         xTaskCreate(SpecTaskEntry, "spectrum", 8192, this, 4, nullptr);
         xTaskCreate(RadioTaskEntry, "radio", 8192, this, 4, nullptr);
