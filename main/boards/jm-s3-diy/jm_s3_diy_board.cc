@@ -353,50 +353,62 @@ private:
         }
     }
 
-    // ==================== 几何自检（诊断用，正式版会删掉） ====================
-    // 本工程单色缓冲：bit=0 点亮、bit=1 熄灭，页内 bit0..bit7 对应同一列的 8 行
-    static void DrawSelfTest(esp_lcd_panel_handle_t panel) {
+    // ==================== 映射自检（诊断版，定稿时整段删除） ====================
+    // 4 个变体轮流刷，每个 6 秒，两个循环后进入正常界面（可通过复位重看）
+    static void DiagDrawVariant(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel, int variant) {
+        uint8_t p;
+
+        // 变体 1/3: 0xDA=0x12(备用 COM 引脚)，变体 2/4: 0xDA=0x02(顺序 COM 引脚)
+        p = (variant == 2 || variant == 4) ? 0x02 : 0x12;
+        esp_lcd_panel_io_tx_param(io, 0xDA, &p, 1);
+        // 变体 1/2: 0xD3=0，变体 3/4: 0xD3=2
+        p = (variant >= 3) ? 0x02 : 0x00;
+        esp_lcd_panel_io_tx_param(io, 0xD3, &p, 1);
+        // 复用率固定 64 行
+        p = 0x3F;
+        esp_lcd_panel_io_tx_param(io, 0xA8, &p, 1);
+
         const int W = 128;
         const int H = 64;
         uint8_t* buf = (uint8_t*)heap_caps_malloc(W * (H / 8), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (buf == nullptr) {
-            ESP_LOGE(TAG, "selftest oom");
+            ESP_LOGE(TAG, "diag oom");
             return;
         }
-        memset(buf, 0xFF, W * (H / 8));
+        memset(buf, 0xFF, W * (H / 8));          // bit=1 熄灭，bit=0 点亮
 
         auto px = [&](int x, int y) {
             if (x < 0 || x >= W || y < 0 || y >= H) return;
             buf[(y >> 3) * W + x] &= (uint8_t)~(1 << (y & 7));
         };
 
-        // 1) 整屏 1 像素外框
-        for (int x = 0; x < W; x++) { px(x, 0); px(x, H - 1); }
+        // 1) 外框：上/中/下三条横线 + 左右两条竖线（缺哪条就说明哪边被裁）
+        for (int x = 0; x < W; x++) { px(x, 0); px(x, 32); px(x, H - 1); }
         for (int y = 0; y < H; y++) { px(0, y); px(W - 1, y); }
 
-        // 2) 左上角 16x8 实心块（用来判断左上角是否被吃掉）
-        for (int y = 1; y <= 8; y++) {
-            for (int x = 1; x <= 16; x++) px(x, y);
+        // 2) 变体编号：左上角画 variant 条 4 行高实心短条（1~4 条）
+        for (int i = 0; i < variant; i++) {
+            int y0 = 2 + i * 7;
+            for (int y = y0; y < y0 + 4; y++) {
+                for (int x = 4; x <= 28; x++) px(x, y);
+            }
         }
 
-        // 3) 右下角 8x32 实心竖条（判断右下角是否被吃掉）
-        for (int y = 32; y <= H - 2; y++) {
-            for (int x = W - 9; x <= W - 2; x++) px(x, y);
+        // 3) 页标记尺：x=100..111 每 8 行一条 1 像素短横线（共 8 条），用来数行有没有被复制或错位
+        for (int k = 0; k < 8; k++) {
+            int y = 4 + k * 8;
+            for (int x = 100; x <= 111; x++) px(x, y);
         }
 
-        // 4) 水平中线 y=32 与竖直中线 x=64
-        for (int x = 0; x < W; x++) px(x, 32);
-        for (int y = 0; y < H; y++) px(64, y);
-
-        // 5) 每条页边界（y=0/8/16/.../56）在左侧画刻度，第 p 页刻度长 6+p，便于数页
-        for (int p = 0; p < 8; p++) {
-            int y = p * 8;
-            for (int x = 1; x <= 6 + p; x++) px(x + 20, y);
+        // 4) 右下角 32x12 实心块（判断右下角是否被吃掉）
+        for (int y = 52; y <= 63; y++) {
+            for (int x = 96; x <= 127; x++) px(x, y);
         }
 
         esp_lcd_panel_draw_bitmap(panel, 0, 0, W, H, buf);
         free(buf);
-        ESP_LOGI(TAG, "selftest pattern drawn");
+        ESP_LOGI(TAG, "diag variant %d (0xDA=%02x 0xD3=%02x)", variant,
+                 (variant == 2 || variant == 4) ? 0x02 : 0x12, (variant >= 3) ? 0x02 : 0x00);
     }
 
     // ==================== 显示初始化 ====================
@@ -446,10 +458,13 @@ private:
         // 与 config.h 里的 DISPLAY_MIRROR_X/Y = true 等价，这里写死一份，保证自检图与 UI 同向
         esp_lcd_panel_mirror(panel_, true, true);
 
-        // 诊断版：上电先直接用面板接口画一张几何自检图（完全不经过 LVGL），保持 10 秒
-        // 用于拍照核对“到底哪几行 / 哪几列没有被正确显示”
-        DrawSelfTest(panel_);
-        vTaskDelay(pdMS_TO_TICKS(10000));
+        // 诊断版：上电轮流试 4 组映射参数，每组 6 秒，画两个循环（共 48 秒）后进正常界面
+        for (int round = 0; round < 2; round++) {
+            for (int v = 1; v <= 4; v++) {
+                DiagDrawVariant(panel_io_, panel_, v);
+                vTaskDelay(pdMS_TO_TICKS(6000));
+            }
+        }
 
         display_ = new OledDisplay(panel_io_, panel_,
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
@@ -493,4 +508,3 @@ public:
 };
 
 DECLARE_BOARD(JmS3DiyBoard);
-//（注：内容由AI生成）
