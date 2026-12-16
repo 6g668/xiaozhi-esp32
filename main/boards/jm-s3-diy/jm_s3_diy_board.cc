@@ -353,62 +353,62 @@ private:
         }
     }
 
-    // ==================== 映射自检（诊断版，定稿时整段删除） ====================
-    // 4 个变体轮流刷，每个 6 秒，两个循环后进入正常界面（可通过复位重看）
-    static void DiagDrawVariant(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel, int variant) {
-        uint8_t p;
-
-        // 变体 1/3: 0xDA=0x12(备用 COM 引脚)，变体 2/4: 0xDA=0x02(顺序 COM 引脚)
-        p = (variant == 2 || variant == 4) ? 0x02 : 0x12;
-        esp_lcd_panel_io_tx_param(io, 0xDA, &p, 1);
-        // 变体 1/2: 0xD3=0，变体 3/4: 0xD3=2
-        p = (variant >= 3) ? 0x02 : 0x00;
-        esp_lcd_panel_io_tx_param(io, 0xD3, &p, 1);
-        // 复用率固定 64 行
-        p = 0x3F;
-        esp_lcd_panel_io_tx_param(io, 0xA8, &p, 1);
-
-        const int W = 128;
-        const int H = 64;
-        uint8_t* buf = (uint8_t*)heap_caps_malloc(W * (H / 8), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    // ==================== 面板自检（不经过 LVGL，定稿时删掉本函数与调用） ====================
+    // 只回答三个问题：① 整屏能不能写进去 ② 64 行的映射对不对 ③ 极性是哪一种
+    // 每一步都打日志，方便对着日志回看画面
+    void RunPanelSelfTest() {
+        uint8_t* buf = (uint8_t*)heap_caps_malloc(128 * 8, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (buf == nullptr) {
-            ESP_LOGE(TAG, "diag oom");
+            ESP_LOGE(TAG, "selftest oom");
             return;
         }
-        memset(buf, 0xFF, W * (H / 8));          // bit=1 熄灭，bit=0 点亮
-
-        auto px = [&](int x, int y) {
-            if (x < 0 || x >= W || y < 0 || y >= H) return;
-            buf[(y >> 3) * W + x] &= (uint8_t)~(1 << (y & 7));
+        auto push = [&](const char* name, int hold_ms) {
+            esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
+            ESP_LOGI(TAG, "selftest %s", name);
+            vTaskDelay(pdMS_TO_TICKS(hold_ms));
         };
 
-        // 1) 外框：上/中/下三条横线 + 左右两条竖线（缺哪条就说明哪边被裁）
-        for (int x = 0; x < W; x++) { px(x, 0); px(x, 32); px(x, H - 1); }
-        for (int y = 0; y < H; y++) { px(0, y); px(W - 1, y); }
+        // T1/T2：整屏一个字节值，看能否整屏点亮，同时确定极性
+        memset(buf, 0x00, 1024);
+        push("T1 all-00", 2500);
+        memset(buf, 0xFF, 1024);
+        push("T2 all-FF", 2500);
 
-        // 2) 变体编号：左上角画 variant 条 4 行高实心短条（1~4 条）
-        for (int i = 0; i < variant; i++) {
-            int y0 = 2 + i * 7;
-            for (int y = y0; y < y0 + 4; y++) {
-                for (int x = 4; x <= 28; x++) px(x, y);
+        // T3/T4：上半屏 / 下半屏，看 64 行有没有被对半砍掉
+        memset(buf, 0x00, 512);
+        memset(buf + 512, 0xFF, 512);
+        push("T3 top-00 bottom-FF", 2500);
+        memset(buf, 0xFF, 512);
+        memset(buf + 512, 0x00, 512);
+        push("T4 top-FF bottom-00", 2500);
+
+        // T5：8 条竖条（每 16 列一换），看列方向有没有被压扁
+        for (int pg = 0; pg < 8; pg++) {
+            for (int x = 0; x < 128; x++) {
+                buf[pg * 128 + x] = ((x / 16) % 2 == 0) ? 0x00 : 0xFF;
             }
         }
+        push("T5 vstripes", 2500);
 
-        // 3) 页标记尺：x=100..111 每 8 行一条 1 像素短横线（共 8 条），用来数行有没有被复制或错位
-        for (int k = 0; k < 8; k++) {
-            int y = 4 + k * 8;
-            for (int x = 100; x <= 111; x++) px(x, y);
+        // T6：单行扫描 0..63 行，每行 300ms
+        // 正常：一条亮线从最上连续移动到最下；异常：只在某处出现 / 跳行 / 完全不动
+        for (int y = 0; y < 64; y++) {
+            memset(buf, 0xFF, 1024);
+            memset(buf + (y >> 3) * 128, 0x00, 128);
+            esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
+            if (y % 8 == 0) {
+                ESP_LOGI(TAG, "selftest sweep row %d", y);
+            }
+            vTaskDelay(pdMS_TO_TICKS(300));
         }
 
-        // 4) 右下角 32x12 实心块（判断右下角是否被吃掉）
-        for (int y = 52; y <= 63; y++) {
-            for (int x = 96; x <= 127; x++) px(x, y);
-        }
-
-        esp_lcd_panel_draw_bitmap(panel, 0, 0, W, H, buf);
+        // T7：整屏点亮 2 秒收尾，然后清屏交给 LVGL
+        memset(buf, 0x00, 1024);
+        push("T7 all-00 end", 2000);
+        memset(buf, 0xFF, 1024);
+        esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
         free(buf);
-        ESP_LOGI(TAG, "diag variant %d (0xDA=%02x 0xD3=%02x)", variant,
-                 (variant == 2 || variant == 4) ? 0x02 : 0x12, (variant >= 3) ? 0x02 : 0x00);
+        ESP_LOGI(TAG, "selftest done");
     }
 
     // ==================== 显示初始化 ====================
@@ -454,17 +454,8 @@ private:
         esp_lcd_panel_invert_color(panel_, false);
         esp_lcd_panel_disp_on_off(panel_, true);
 
-        // 方向：0xA0 + 0xC0（撤销驱动默认的 0xA1 + 0xC8）
-        // 与 config.h 里的 DISPLAY_MIRROR_X/Y = true 等价，这里写死一份，保证自检图与 UI 同向
-        esp_lcd_panel_mirror(panel_, true, true);
-
-        // 诊断版：上电轮流试 4 组映射参数，每组 6 秒，画两个循环（共 48 秒）后进正常界面
-        for (int round = 0; round < 2; round++) {
-            for (int v = 1; v <= 4; v++) {
-                DiagDrawVariant(panel_io_, panel_, v);
-                vTaskDelay(pdMS_TO_TICKS(6000));
-            }
-        }
+        // 面板自检：约 32 秒，跑完自动进入 LVGL 正常界面
+        RunPanelSelfTest();
 
         display_ = new OledDisplay(panel_io_, panel_,
                                    DISPLAY_WIDTH, DISPLAY_HEIGHT,
