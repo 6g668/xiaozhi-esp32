@@ -354,57 +354,67 @@ private:
     }
 
     // ==================== 面板自检（不经过 LVGL，定稿时删掉本函数与调用） ====================
-    // 只回答三个问题：① 整屏能不能写进去 ② 64 行的映射对不对 ③ 极性是哪一种
-    // 每一步都打日志，方便对着日志回看画面
+    // 这一版只做一件事：把"行/列映射"变成能用眼睛数出来的条纹，
+    // 每种图案都打日志，跑完约 30 秒自动进正常界面。
     void RunPanelSelfTest() {
         uint8_t* buf = (uint8_t*)heap_caps_malloc(128 * 8, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (buf == nullptr) {
             ESP_LOGE(TAG, "selftest oom");
             return;
         }
+
+        // 0 = 点亮（驱动约定的反极性），所以先把整帧填 0xFF = 全灭，再逐位清 0
+        auto set_row = [&](int y, bool lit) {
+            uint8_t mask = (uint8_t)(1 << (y & 7));
+            uint8_t* row = buf + (y >> 3) * 128;
+            for (int x = 0; x < 128; x++) {
+                if (lit) row[x] &= (uint8_t)~mask; else row[x] |= mask;
+            }
+        };
         auto push = [&](const char* name, int hold_ms) {
             esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
             ESP_LOGI(TAG, "selftest %s", name);
             vTaskDelay(pdMS_TO_TICKS(hold_ms));
         };
 
-        // T1/T2：整屏一个字节值，看能否整屏点亮，同时确定极性
-        memset(buf, 0x00, 1024);
-        push("T1 all-00", 2500);
+        // F0 / F1：整屏同色，确认整帧写入是否生效（应该整块亮、整块灭）
         memset(buf, 0xFF, 1024);
-        push("T2 all-FF", 2500);
+        push("F0 all-FF", 4000);
+        memset(buf, 0x00, 1024);
+        push("F1 all-00", 4000);
 
-        // T3/T4：上半屏 / 下半屏，看 64 行有没有被对半砍掉
-        memset(buf, 0x00, 512);
-        memset(buf + 512, 0xFF, 512);
-        push("T3 top-00 bottom-FF", 2500);
-        memset(buf, 0xFF, 512);
-        memset(buf + 512, 0x00, 512);
-        push("T4 top-FF bottom-00", 2500);
+        // F2：8 条横纹（每条 4 行亮 / 4 行暗）。正常屏应数到 8 条
+        memset(buf, 0xFF, 1024);
+        for (int y = 0; y < 64; y++) {
+            if ((y / 4) % 2 == 0) set_row(y, true);
+        }
+        push("F2 hbands4 (expect 8)", 6000);
 
-        // T5：8 条竖条（每 16 列一换），看列方向有没有被压扁
+        // F3：16 条横纹（每条 2 行亮 / 2 行暗）。正常屏应数到 16 条
+        memset(buf, 0xFF, 1024);
+        for (int y = 0; y < 64; y++) {
+            if ((y / 2) % 2 == 0) set_row(y, true);
+        }
+        push("F3 hbands2 (expect 16)", 6000);
+
+        // F4：8 条竖纹（每条 8 列亮 / 8 列暗）。正常屏应数到 8 条
+        memset(buf, 0xFF, 1024);
         for (int pg = 0; pg < 8; pg++) {
             for (int x = 0; x < 128; x++) {
-                buf[pg * 128 + x] = ((x / 16) % 2 == 0) ? 0x00 : 0xFF;
+                if ((x / 8) % 2 == 0) buf[pg * 128 + x] = 0x00;
             }
         }
-        push("T5 vstripes", 2500);
+        push("F4 vbands8 (expect 8)", 6000);
 
-        // T6：单行扫描 0..63 行，每行 300ms
-        // 正常：一条亮线从最上连续移动到最下；异常：只在某处出现 / 跳行 / 完全不动
-        for (int y = 0; y < 64; y++) {
-            memset(buf, 0xFF, 1024);
-            memset(buf + (y >> 3) * 128, 0x00, 128);
-            esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
-            if (y % 8 == 0) {
-                ESP_LOGI(TAG, "selftest sweep row %d", y);
-            }
-            vTaskDelay(pdMS_TO_TICKS(300));
-        }
+        // F5 / F6：最上一行 / 最下一行单独点亮，看边界行能不能点亮
+        memset(buf, 0xFF, 1024);
+        set_row(0, true);
+        push("F5 row0", 4000);
+        memset(buf, 0xFF, 1024);
+        set_row(63, true);
+        push("F6 row63", 4000);
 
-        // T7：整屏点亮 2 秒收尾，然后清屏交给 LVGL
-        memset(buf, 0x00, 1024);
-        push("T7 all-00 end", 2000);
+        // 收尾清屏
         memset(buf, 0xFF, 1024);
         esp_lcd_panel_draw_bitmap(panel_, 0, 0, 128, 64, buf);
         free(buf);
