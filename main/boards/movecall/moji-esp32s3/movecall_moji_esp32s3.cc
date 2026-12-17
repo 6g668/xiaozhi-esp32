@@ -9,6 +9,9 @@
 #include <esp_log.h>
 #include <esp_efuse_table.h>
 #include <driver/i2c_master.h>
+#include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -18,6 +21,19 @@
 #include "driver/spi_master.h"
 
 #define TAG "MojiST7789"
+
+// 供电偏弱时，WiFi 发射瞬间电流冲高会把电压拉塌导致反复重启。
+// 等 WiFi 栈起来后把最大发射功率压到 13dBm，可显著降低峰值电流。
+static void LimitWifiTxPowerTask(void*) {
+    for (int i = 0; i < 30; ++i) {
+        if (esp_wifi_set_max_tx_power(52) == ESP_OK) {
+            ESP_LOGI(TAG, "WiFi max tx power limited to 13dBm");
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    vTaskDelete(NULL);
+}
 
 class MovecallMojiESP32S3 : public WifiBoard {
 private:
@@ -105,6 +121,7 @@ public:
         InitializeSt7789Display();
         InitializeButtons();
         GetBacklight()->RestoreBrightness();
+        xTaskCreate(LimitWifiTxPowerTask, "limit_tx_power", 3072, nullptr, 3, nullptr);
     }
 
     virtual Led* GetLed() override {
