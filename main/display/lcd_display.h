@@ -30,6 +30,11 @@ protected:
     bool emotion_uses_image_ = false;
     lv_obj_t* emoji_box_ = nullptr;
     lv_obj_t* chat_message_label_ = nullptr;
+    // Idle clock/calendar home panel: big time + one line date/weekday
+    lv_obj_t* clock_panel_ = nullptr;
+    lv_obj_t* clock_time_label_ = nullptr;
+    lv_obj_t* clock_date_label_ = nullptr;
+    int last_clock_minute_ = -1;
     esp_timer_handle_t preview_timer_ = nullptr;
     std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
     bool hide_subtitle_ = false;  // Control whether to hide chat messages/subtitles
@@ -52,6 +57,7 @@ public:
     virtual void ClearChatMessages() override;
     virtual void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
     virtual void SetupUI() override;
+    virtual void UpdateStatusBar(bool update_all = false) override;
     // Add theme switching function
     virtual void SetTheme(Theme* theme) override;
 

@@ -10,8 +10,10 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
     gpio_num_t pa_pin, uint8_t es8311_addr, bool use_mclk, bool pa_inverted) {
     duplex_ = true; // 是否双工
-    input_reference_ = false; // 是否使用参考输入，实现回声消除
-    input_channels_ = 1; // 输入通道数
+    // 单麦 + ES8311 内部数字回采：把 DACL 播放信号作为参考通道送给 AEC，实现设备端回声消除（打断）。
+    // ES8311 0x44=0x48 时 I2S 左槽(L)=DACL 播放参考、右槽(R)=ADC 麦克风。
+    input_reference_ = true; // 是否使用参考输入，实现回声消除
+    input_channels_ = 2; // 输入通道数：1 麦 + 1 参考（交织）
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
     pa_pin_ = pa_pin;
@@ -93,12 +95,20 @@ void Es8311AudioCodec::UpdateDeviceState() {
 
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
-            .channel = 1,
+            .channel = (uint8_t)input_channels_, // 2：左槽=播放参考(DACL)，右槽=ADC 麦；AFE 需要 [麦,参考] 交织，Read 内重排
             .channel_mask = 0,
             .sample_rate = (uint32_t)input_sample_rate_,
             .mclk_multiple = 0,
         };
         ESP_ERROR_CHECK(esp_codec_dev_open(dev_, &fs));
+
+        // esp_codec_dev 的 es8311_open 默认把 0x44 写成 0x58（ADCDAT_SEL=ADCL+DACR），
+        // 必须在 open 返回之后用 ctrl_if 覆盖为 0x48（ADCDAT_SEL=4：L=DACL loopback 播放参考，R=ADC 麦）。
+        uint8_t reg44 = 0x48;
+        ESP_ERROR_CHECK(static_cast<esp_err_t>(
+            ctrl_if_->write_reg(ctrl_if_, 0x44, 1, &reg44, 1)));
+        ESP_LOGI(TAG, "ES8311 reg0x44 set to 0x48 (DACL ref + ADC mic) for device AEC");
+
         ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(dev_, input_gain_));
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev_, output_volume_));
     } else if (!input_enabled_ && !output_enabled_ && dev_ != nullptr) {
@@ -205,6 +215,17 @@ void Es8311AudioCodec::EnableOutput(bool enable) {
 int Es8311AudioCodec::Read(int16_t* dest, int samples) {
     if (input_enabled_) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(dev_, (void*)dest, samples * sizeof(int16_t)));
+        // ES8311 0x44=0x48 原始交织为 [参考(L), 麦(R)]，而 AFE input_format="MR" 要求 [麦, 参考]。
+        // samples 是 int16 总数（每帧 2 个），这里把每帧的两个槽位交换：ref,mic -> mic,ref。
+        if (input_reference_ && input_channels_ == 2) {
+            int frames = samples / 2;
+            for (int i = 0; i < frames; ++i) {
+                int16_t ref = dest[2 * i];       // 左槽：DACL 播放参考
+                int16_t mic = dest[2 * i + 1];    // 右槽：ADC 麦克风
+                dest[2 * i] = mic;                // AFE 第 1 通道 = 麦
+                dest[2 * i + 1] = ref;            // AFE 第 2 通道 = 参考
+            }
+        }
     }
     return samples;
 }

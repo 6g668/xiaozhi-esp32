@@ -1,5 +1,6 @@
 #include "lcd_display.h"
 #include "assets/lang_config.h"
+#include "application.h"
 #include "gif/lvgl_gif.h"
 #include "lvgl_theme.h"
 #include "settings.h"
@@ -14,6 +15,7 @@
 #include <src/misc/cache/lv_cache.h>
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 #include "board.h"
@@ -24,6 +26,7 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 LV_FONT_DECLARE(BUILTIN_ICON_FONT);
 LV_FONT_DECLARE(font_material_symbols_30_4);
 LV_FONT_DECLARE(font_noto_emoji_30_4);
+LV_FONT_DECLARE(font_noto_sans_basic_30_4);
 
 void LcdDisplay::InitializeLcdThemes() {
     auto text_font = std::make_shared<LvglBuiltInFont>(&BUILTIN_TEXT_FONT);
@@ -1096,6 +1099,85 @@ void LcdDisplay::SetupUI() {
     lv_obj_set_style_text_color(low_battery_label_, lv_color_white(), 0);
     lv_obj_center(low_battery_label_);
     lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+
+    /* Idle clock/calendar home panel: big HH:MM centered, one date line below.
+       Hidden by default; shown only when device is idle (see UpdateStatusBar). */
+    clock_panel_ = lv_obj_create(screen);
+    lv_obj_set_size(clock_panel_, LV_HOR_RES, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(clock_panel_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(clock_panel_, 0, 0);
+    lv_obj_set_style_pad_all(clock_panel_, 0, 0);
+    lv_obj_set_flex_flow(clock_panel_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(clock_panel_, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_align(clock_panel_, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(clock_panel_, LV_OBJ_FLAG_HIDDEN);
+
+    clock_time_label_ = lv_label_create(clock_panel_);
+    lv_obj_set_style_text_font(clock_time_label_, &font_noto_sans_basic_30_4, 0);
+    lv_obj_set_style_text_color(clock_time_label_, lvgl_theme->text_color(), 0);
+    lv_obj_set_style_text_align(clock_time_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(clock_time_label_, "--:--");
+
+    clock_date_label_ = lv_label_create(clock_panel_);
+    lv_obj_set_style_text_font(clock_date_label_, text_font, 0);
+    lv_obj_set_style_text_color(clock_date_label_, lvgl_theme->text_color(), 0);
+    lv_obj_set_style_text_align(clock_date_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(clock_date_label_, lvgl_theme->spacing(4), 0);
+    lv_label_set_text(clock_date_label_, "");
+}
+
+void LcdDisplay::UpdateStatusBar(bool update_all) {
+    // Let the base class update status icons, battery, network and the small
+    // status_label_ clock first.
+    LvglDisplay::UpdateStatusBar(update_all);
+
+    if (clock_panel_ == nullptr) {
+        return;
+    }
+
+    auto& app = Application::GetInstance();
+    DisplayLockGuard lock(this);
+
+    if (app.GetDeviceState() != kDeviceStateIdle) {
+        // Not idle: hide the home clock panel and reset so it redraws on return.
+        last_clock_minute_ = -1;
+        if (!lv_obj_has_flag(clock_panel_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(clock_panel_, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+
+    time_t now = time(NULL);
+    struct tm* tm_now = localtime(&now);
+    if (tm_now->tm_year < 2025 - 1900) {
+        // Time not synced yet: keep panel hidden.
+        if (!lv_obj_has_flag(clock_panel_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(clock_panel_, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+
+    int cur_min = tm_now->tm_hour * 60 + tm_now->tm_min;
+    bool need_refresh = update_all || cur_min != last_clock_minute_;
+
+    if (lv_obj_has_flag(clock_panel_, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_remove_flag(clock_panel_, LV_OBJ_FLAG_HIDDEN);
+        need_refresh = true;
+    }
+
+    if (need_refresh) {
+        last_clock_minute_ = cur_min;
+        char time_str[16];
+        strftime(time_str, sizeof(time_str), "%H:%M", tm_now);
+        lv_label_set_text(clock_time_label_, time_str);
+
+        // ASCII date + English weekday abbreviation (30px font has Latin glyphs,
+        // avoids missing Chinese weekday glyphs). e.g. "2026-12-17 Thu"
+        char date_str[24];
+        strftime(date_str, sizeof(date_str), "%Y-%m-%d %a", tm_now);
+        lv_label_set_text(clock_date_label_, date_str);
+    }
 }
 
 void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
@@ -1341,6 +1423,12 @@ void LcdDisplay::SetTheme(Theme* theme) {
     lv_obj_set_style_text_color(mute_label_, lvgl_theme->text_color(), 0);
     lv_obj_set_style_text_color(battery_label_, lvgl_theme->text_color(), 0);
     lv_obj_set_style_text_color(emoji_label_, lvgl_theme->text_color(), 0);
+    if (clock_time_label_ != nullptr) {
+        lv_obj_set_style_text_color(clock_time_label_, lvgl_theme->text_color(), 0);
+    }
+    if (clock_date_label_ != nullptr) {
+        lv_obj_set_style_text_color(clock_date_label_, lvgl_theme->text_color(), 0);
+    }
 
     // If we have the chat message style, update all message bubbles
 #if CONFIG_USE_WECHAT_MESSAGE_STYLE
