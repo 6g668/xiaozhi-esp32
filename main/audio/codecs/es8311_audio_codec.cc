@@ -58,9 +58,31 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
 
     if (codec_if_ == nullptr) {
         ESP_LOGE(TAG, "Failed to create Es8311AudioCodec");
-    } else {
-        ESP_LOGI(TAG, "Es8311AudioCodec initialized");
+        return;
     }
+
+    // 关键：输入/输出拆成两个独立设备句柄（与 es8388 方案一致）。
+    // 播放保持单声道(channel=1)，仅录音用 2 声道(麦+回采)，避免播放缓冲按 2 声道解释而崩溃。
+    esp_codec_dev_cfg_t outdev_cfg = {
+        .dev_type = ESP_CODEC_DEV_TYPE_OUT,
+        .codec_if = codec_if_,
+        .data_if = data_if_,
+    };
+    output_dev_ = esp_codec_dev_new(&outdev_cfg);
+    assert(output_dev_ != NULL);
+
+    esp_codec_dev_cfg_t indev_cfg = {
+        .dev_type = ESP_CODEC_DEV_TYPE_IN,
+        .codec_if = codec_if_,
+        .data_if = data_if_,
+    };
+    input_dev_ = esp_codec_dev_new(&indev_cfg);
+    assert(input_dev_ != NULL);
+
+    esp_codec_set_disable_when_closed(output_dev_, false);
+    esp_codec_set_disable_when_closed(input_dev_, false);
+
+    ESP_LOGI(TAG, "Es8311AudioCodec initialized (split in/out, ref input)");
 }
 
 void Es8311AudioCodec::ResetCodec() {
@@ -68,58 +90,28 @@ void Es8311AudioCodec::ResetCodec() {
     // recommended by the initialization guide. Normal codec initialization
     // releases the reset and starts the state machine.
     uint8_t reset_value = 0x1F;
-    ESP_ERROR_CHECK(static_cast<esp_err_t>(
+    ESP_ERROR_CHECK_WITHOUT_ABORT(static_cast<esp_err_t>(
         ctrl_if_->write_reg(ctrl_if_, 0x00, 1, &reset_value, 1)));
     vTaskDelay(pdMS_TO_TICKS(5));
     ESP_LOGI(TAG, "ES8311 software reset complete");
 }
 
 Es8311AudioCodec::~Es8311AudioCodec() {
-    esp_codec_dev_delete(dev_);
+    if (output_dev_ != nullptr) {
+        esp_codec_dev_close(output_dev_);
+        esp_codec_dev_delete(output_dev_);
+        output_dev_ = nullptr;
+    }
+    if (input_dev_ != nullptr) {
+        esp_codec_dev_close(input_dev_);
+        esp_codec_dev_delete(input_dev_);
+        input_dev_ = nullptr;
+    }
 
     audio_codec_delete_codec_if(codec_if_);
     audio_codec_delete_ctrl_if(ctrl_if_);
     audio_codec_delete_gpio_if(gpio_if_);
     audio_codec_delete_data_if(data_if_);
-}
-
-void Es8311AudioCodec::UpdateDeviceState() {
-    if ((input_enabled_ || output_enabled_) && dev_ == nullptr) {
-        esp_codec_dev_cfg_t dev_cfg = {
-            .dev_type = ESP_CODEC_DEV_TYPE_IN_OUT,
-            .codec_if = codec_if_,
-            .data_if = data_if_,
-        };
-        dev_ = esp_codec_dev_new(&dev_cfg);
-        assert(dev_ != NULL);
-
-        esp_codec_dev_sample_info_t fs = {
-            .bits_per_sample = 16,
-            .channel = (uint8_t)input_channels_, // 2：左槽=播放参考(DACL)，右槽=ADC 麦；AFE 需要 [麦,参考] 交织，Read 内重排
-            .channel_mask = 0,
-            .sample_rate = (uint32_t)input_sample_rate_,
-            .mclk_multiple = 0,
-        };
-        ESP_ERROR_CHECK(esp_codec_dev_open(dev_, &fs));
-
-        // esp_codec_dev 的 es8311_open 默认把 0x44 写成 0x58（ADCDAT_SEL=ADCL+DACR），
-        // 必须在 open 返回之后用 ctrl_if 覆盖为 0x48（ADCDAT_SEL=4：L=DACL loopback 播放参考，R=ADC 麦）。
-        uint8_t reg44 = 0x48;
-        ESP_ERROR_CHECK(static_cast<esp_err_t>(
-            ctrl_if_->write_reg(ctrl_if_, 0x44, 1, &reg44, 1)));
-        ESP_LOGI(TAG, "ES8311 reg0x44 set to 0x48 (DACL ref + ADC mic) for device AEC");
-
-        ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(dev_, input_gain_));
-        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev_, output_volume_));
-    } else if (!input_enabled_ && !output_enabled_ && dev_ != nullptr) {
-        ESP_ERROR_CHECK(esp_codec_dev_close(dev_));
-        esp_codec_dev_delete(dev_);
-        dev_ = nullptr;
-    }
-    if (pa_pin_ != GPIO_NUM_NC) {
-        int level = output_enabled_ ? 1 : 0;
-        gpio_set_level(pa_pin_, pa_inverted_ ? !level : level);
-    }
 }
 
 void Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din) {
@@ -182,39 +174,91 @@ void Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
 
 void Es8311AudioCodec::SetOutputVolume(int volume) {
     std::lock_guard<std::mutex> lock(data_if_mutex_);
-    if (dev_ != nullptr) {
-        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev_, volume));
+    if (output_dev_ != nullptr) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_set_out_vol(output_dev_, volume));
     }
     AudioCodec::SetOutputVolume(volume);
 }
 
 void Es8311AudioCodec::EnableInput(bool enable) {
     std::lock_guard<std::mutex> lock(data_if_mutex_);
-    if (codec_if_ == nullptr) {
+    if (codec_if_ == nullptr || input_dev_ == nullptr) {
         return;
     }
     if (enable == input_enabled_) {
         return;
     }
+    if (enable) {
+        esp_codec_dev_sample_info_t fs = {
+            .bits_per_sample = 16,
+            .channel = (uint8_t)input_channels_,
+            .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0),
+            .sample_rate = (uint32_t)input_sample_rate_,
+            .mclk_multiple = 0,
+        };
+        if (input_reference_) {
+            fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
+        }
+        if (esp_codec_dev_open(input_dev_, &fs) != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "Failed to open input device");
+            return;
+        }
+        if (input_reference_) {
+            // esp_codec_dev 的 es8311_open 默认把 0x44 写成 0x58（ADCDAT_SEL=ADCL+DACR），
+            // 必须在 open 返回之后用 ctrl_if 覆盖为 0x48（L=DACL loopback 播放参考，R=ADC 麦）。
+            uint8_t reg44 = 0x48;
+            if (ctrl_if_->write_reg(ctrl_if_, 0x44, 1, &reg44, 1) != 0) {
+                ESP_LOGW(TAG, "Failed to set ES8311 reg0x44=0x48, AEC reference may be wrong");
+            } else {
+                ESP_LOGI(TAG, "ES8311 reg0x44 set to 0x48 (DACL ref + ADC mic) for device AEC");
+            }
+        }
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_set_in_gain(input_dev_, input_gain_));
+    } else {
+        esp_codec_dev_close(input_dev_);
+    }
     AudioCodec::EnableInput(enable);
-    UpdateDeviceState();
 }
 
 void Es8311AudioCodec::EnableOutput(bool enable) {
     std::lock_guard<std::mutex> lock(data_if_mutex_);
-    if (codec_if_ == nullptr) {
+    if (codec_if_ == nullptr || output_dev_ == nullptr) {
         return;
     }
     if (enable == output_enabled_) {
         return;
     }
+    if (enable) {
+        if (!output_device_opened_) {
+            esp_codec_dev_sample_info_t fs = {
+                .bits_per_sample = 16,
+                .channel = 1,   // 播放单声道
+                .channel_mask = 0,
+                .sample_rate = (uint32_t)output_sample_rate_,
+                .mclk_multiple = 0,
+            };
+            if (esp_codec_dev_open(output_dev_, &fs) != ESP_CODEC_DEV_OK) {
+                ESP_LOGE(TAG, "Failed to open output device");
+                return;
+            }
+            output_device_opened_ = true;
+        }
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
+    } else if (output_device_opened_) {
+        esp_codec_dev_close(output_dev_);
+        output_device_opened_ = false;
+    }
+
+    if (pa_pin_ != GPIO_NUM_NC) {
+        int level = enable ? 1 : 0;
+        gpio_set_level(pa_pin_, pa_inverted_ ? !level : level);
+    }
     AudioCodec::EnableOutput(enable);
-    UpdateDeviceState();
 }
 
 int Es8311AudioCodec::Read(int16_t* dest, int samples) {
-    if (input_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(dev_, (void*)dest, samples * sizeof(int16_t)));
+    if (input_enabled_ && input_dev_ != nullptr) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
         // ES8311 0x44=0x48 原始交织为 [参考(L), 麦(R)]，而 AFE input_format="MR" 要求 [麦, 参考]。
         // samples 是 int16 总数（每帧 2 个），这里把每帧的两个槽位交换：ref,mic -> mic,ref。
         if (input_reference_ && input_channels_ == 2) {
@@ -231,8 +275,8 @@ int Es8311AudioCodec::Read(int16_t* dest, int samples) {
 }
 
 int Es8311AudioCodec::Write(const int16_t* data, int samples) {
-    if (output_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(dev_, (void*)data, samples * sizeof(int16_t)));
+    if (output_enabled_ && output_dev_ != nullptr) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
     }
     return samples;
 }
