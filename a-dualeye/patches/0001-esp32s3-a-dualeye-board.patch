@@ -1,0 +1,144 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 7de8351..cec364f 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -206,6 +206,8 @@ elseif(CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_V2)
+     set(BOARD_TYPE "doit-esp32s3-eye-6824-v2")
+ elseif(CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311)
+     set(BOARD_TYPE "doit-esp32s3-eye-8311")
++elseif(CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE)
++    set(BOARD_TYPE "esp32s3-a-dualeye")
+ endif()
+ file(GLOB BOARD_SOURCES
+     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_TYPE}/*.cc
+diff --git a/main/Kconfig.projbuild b/main/Kconfig.projbuild
+index c76280d..34ba880 100644
+--- a/main/Kconfig.projbuild
++++ b/main/Kconfig.projbuild
+@@ -277,6 +277,8 @@ choice BOARD_TYPE
+         bool "doit-esp32s3-eye-8311"
+     config BOARD_TYPE_DOIT_ESP32S3_EYE_6824_V2
+         bool "doit-esp32s3-eye-6824-v2"
++    config BOARD_TYPE_ESP32S3_A_DUALEYE
++        bool "esp32s3-a-dualeye (A板双目魔眼)"
+ endchoice
+ 
+ choice ESP_S3_LCD_EV_Board_Version_TYPE
+@@ -399,7 +401,7 @@ endchoice
+ config USE_EYE_STYLE_ES8311
+     bool "使用魔眼界面风格(ES8311)"
+     default n
+-    depends on BOARD_TYPE_DOIT_ESP32S3_EYE_8311
++    depends on BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || BOARD_TYPE_ESP32S3_A_DUALEYE
+     help
+         使用魔眼界面风格(ES8311)
+ 
+diff --git a/main/application.cc b/main/application.cc
+index 89ac8ec..0fefcdd 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -678,8 +678,10 @@ void Application::Start()
+             } });
+     bool protocol_started = protocol_->Start();
+ #if CONFIG_USE_EYE_STYLE_ES8311 || CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_QSPI
+-    // 按键初始化
+-    // touch_button_ = std::make_unique<TouchButton>();
++#if CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE
++    // A 板双目：启用 4 路电容触摸（GPIO1/2/13/14）
++    touch_button_ = std::make_unique<TouchButton>();
++#endif
+ #endif
+ 
+     audio_debugger_ = std::make_unique<AudioDebugger>();
+diff --git a/main/boards/common/touch_button.cc b/main/boards/common/touch_button.cc
+index d72dd11..71137b4 100644
+--- a/main/boards/common/touch_button.cc
++++ b/main/boards/common/touch_button.cc
+@@ -12,6 +12,13 @@ static const char *TAG = "Touch Button";
+ #define TP3_NUM_5 TOUCH_PAD_NUM5
+ #define TP2_NUM_6 TOUCH_PAD_NUM6
+ #define TP1_NUM_7 TOUCH_PAD_NUM7
++#elif CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE
++// A 板双目：触摸通道绑定 GPIO1 / GPIO2 / GPIO13 / GPIO14
++// 宏名沿用 8311 命名，语义：TP4=随机看向, TP3=视线追踪, TP2=换眼白(ocean girl), TP1=眼白复位
++#define TP4_NUM_4 TOUCH_PAD_NUM1
++#define TP3_NUM_5 TOUCH_PAD_NUM2
++#define TP2_NUM_6 TOUCH_PAD_NUM13
++#define TP1_NUM_7 TOUCH_PAD_NUM14
+ #elif CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_QSPI
+ #define TH1_NUM_3 TOUCH_PAD_NUM3
+ #define TH2_NUM_4 TOUCH_PAD_NUM4
+@@ -29,6 +36,11 @@ static const touch_pad_t channel_array[TOUCH_BUTTON_NUM] = {
+     TP3_NUM_5, // GPIO5
+     TP2_NUM_6, // GPIO6
+     TP1_NUM_7, // GPIO7
++#elif CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE
++    TP4_NUM_4, // GPIO1
++    TP3_NUM_5, // GPIO2
++    TP2_NUM_6, // GPIO13
++    TP1_NUM_7, // GPIO14
+ #elif CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_QSPI
+     TH1_NUM_3,
+     TH2_NUM_4,
+diff --git a/main/display/lcd_display.cc b/main/display/lcd_display.cc
+index be024bf..ad8f1aa 100644
+--- a/main/display/lcd_display.cc
++++ b/main/display/lcd_display.cc
+@@ -67,7 +67,7 @@ const ThemeColors LIGHT_THEME = {
+ 
+ LV_FONT_DECLARE(font_awesome_30_4);
+ 
+-#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF
++#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || (CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF || CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE)
+ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
+                        esp_lcd_panel_io_handle_t panel_io2, esp_lcd_panel_handle_t panel2, DisplayFonts fonts, int width, int height)
+     : panel_io_(panel_io), panel_(panel), panel_io_2(panel_io2), panel_2(panel2), fonts_(fonts)
+@@ -187,7 +187,7 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
+     SetupUI();
+ }
+ 
+-#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF
++#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || (CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF || CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE)
+ DualScreenDisplay::DualScreenDisplay(esp_lcd_panel_io_handle_t panel_io1, esp_lcd_panel_handle_t panel1,
+                                      esp_lcd_panel_io_handle_t panel_io2, esp_lcd_panel_handle_t panel2,
+                                      int width, int height, int offset_x, int offset_y,
+@@ -1461,7 +1461,7 @@ void LcdDisplay::SetTheme(const std::string &theme_name)
+ //         ESP_LOGE(TAG, "Failed to turn on main panel: %s", esp_err_to_name(ret));
+ //     }
+ 
+-// #if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF
++// #if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || (CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF || CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE)
+ //     // 2️⃣ 如果是双屏（如 8311/6824），同步重新初始化第二块屏幕
+ //     if (panel_2)
+ //     {
+diff --git a/main/display/lcd_display.h b/main/display/lcd_display.h
+index d997659..a2adc67 100644
+--- a/main/display/lcd_display.h
++++ b/main/display/lcd_display.h
+@@ -30,7 +30,7 @@ protected:
+     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
+     esp_lcd_panel_handle_t panel_ = nullptr;
+ 
+-#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF
++#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || (CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF || CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE)
+     esp_lcd_panel_io_handle_t panel_io_2 = nullptr;
+     esp_lcd_panel_handle_t panel_2 = nullptr;
+ #endif
+@@ -56,7 +56,7 @@ protected:
+ protected:
+ // 添加protected构造函数
+ // 添加protected构造函数
+-#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF
++#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || (CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF || CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE)
+     LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
+                esp_lcd_panel_io_handle_t panel_io2, esp_lcd_panel_handle_t panel2, DisplayFonts fonts, int width, int height);
+ #endif
+@@ -109,7 +109,7 @@ public:
+                   DisplayFonts fonts);
+ };
+ 
+-#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF
++#if CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_8311 || (CONFIG_BOARD_TYPE_DOIT_ESP32S3_EYE_6824_DIFF || CONFIG_BOARD_TYPE_ESP32S3_A_DUALEYE)
+ // SPI双屏驱动
+ class DualScreenDisplay : public LcdDisplay
+ {
